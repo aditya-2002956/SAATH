@@ -1,40 +1,46 @@
 import { StatusBar } from 'expo-status-bar';
-import { useState, type Dispatch, type SetStateAction } from 'react';
+import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   Alert,
+  type HostInstance,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
-  StatusBar as RNStatusBar,
   StyleSheet,
   Text,
   TextInput,
   useWindowDimensions,
   View,
 } from 'react-native';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 /* ------------------------------------------------------------------ */
 /* Theme                                                               */
 /* ------------------------------------------------------------------ */
 
-// Muted, calm palette: deep teal for trust, sage for reassurance,
-// warm sand backgrounds for comfort, and a soft clay for the SOS action
-// so it stands out without feeling alarming.
+// Discreet dark palette: near-black backgrounds so the screen is quiet
+// and low-glare, soft teal accents for trust, and a muted clay for SOS
+// so it is easy to find without looking alarming.
 const colors = {
-  background: '#F5F1EA',
-  surface: '#FFFDF9',
-  primary: '#2F5D62',
-  primarySoft: '#DCE8E4',
+  background: '#0D0E0F', // near-black app background
+  surface: '#17191B', // cards
+  surfaceRaised: '#202326', // menus, inputs
+  primary: '#8CC5BC', // soft teal for links, active tabs, accents
+  primaryStrong: '#2F5D62', // deep teal fill for main buttons
+  primarySoft: '#1D3331', // dark teal tint for pills
+  onPrimary: '#EEF5F3', // text on deep teal buttons
   sage: '#8FB3A7',
-  clay: '#B9705A',
-  clayDeep: '#9C5A47',
-  claySoft: '#F1DED6',
-  text: '#26323A',
-  textMuted: '#6B7680',
-  border: '#E7E0D5',
-  success: '#5F8F6F',
-  amber: '#C49A4A',
+  clay: '#A4604C', // SOS button
+  clayDeep: '#8A4F3E', // SOS pressed
+  claySoft: '#33231E', // SOS ring / warning tint
+  clayText: '#E0A592', // readable clay text (delete, errors)
+  text: '#E8E6E3', // main text
+  textMuted: '#9AA1A6', // secondary text
+  border: '#2A2D30',
+  success: '#7FB08E',
+  amber: '#D1AE6A',
 };
 
 /* ------------------------------------------------------------------ */
@@ -50,13 +56,13 @@ type TrustedContact = {
 };
 
 const SAMPLE_CONTACTS: TrustedContact[] = [
-  { id: '1', name: 'Priya Sharma', relation: 'Sister', phone: '+91 98765 43210', tint: '#DCE8E4' },
-  { id: '2', name: 'Meera Iyer', relation: 'Best friend', phone: '+91 91234 56780', tint: '#E8E1F0' },
-  { id: '3', name: 'Rohan Verma', relation: 'Flatmate', phone: '+91 99887 76655', tint: '#F3E7D3' },
+  { id: '1', name: 'Priya Sharma', relation: 'Sister', phone: '+91 98765 43210', tint: '#1D3331' },
+  { id: '2', name: 'Meera Iyer', relation: 'Best friend', phone: '+91 91234 56780', tint: '#2A2536' },
+  { id: '3', name: 'Rohan Verma', relation: 'Flatmate', phone: '+91 99887 76655', tint: '#332C1F' },
 ];
 
-// Soft avatar colours. New contacts take turns through this list.
-const AVATAR_TINTS = ['#DCE8E4', '#E8E1F0', '#F3E7D3', '#E1E9F0'];
+// Dark, muted avatar colours. New contacts take turns through this list.
+const AVATAR_TINTS = ['#1D3331', '#2A2536', '#332C1F', '#1E2934'];
 
 // Keep only the digits, and drop a leading "91" country code if present.
 // "+91 98765-43210" -> "9876543210",  "98765 43210" -> "9876543210"
@@ -95,8 +101,21 @@ const TABS: { key: Tab; label: string }[] = [
 /* App: holds shared state and switches between screens                */
 /* ------------------------------------------------------------------ */
 
+// SafeAreaProvider measures the phone's system bars (status bar at the top,
+// navigation bar / gesture line at the bottom) and shares those sizes with
+// every component below it through useSafeAreaInsets().
 export default function App() {
+  return (
+    <SafeAreaProvider>
+      <AppContent />
+    </SafeAreaProvider>
+  );
+}
+
+function AppContent() {
   const { width } = useWindowDimensions();
+  // Real sizes of the system bars on THIS phone, e.g. { top: 32, bottom: 48 }.
+  const insets = useSafeAreaInsets();
   const horizontalPadding = width < 360 ? 16 : 20;
 
   // Which tab is showing. Starts on Home.
@@ -108,8 +127,10 @@ export default function App() {
   const [contacts, setContacts] = useState<TrustedContact[]>(SAMPLE_CONTACTS);
 
   return (
-    <View style={styles.root}>
-      <StatusBar style="dark" />
+    // Push content below the status bar by exactly its height.
+    <View style={[styles.root, { paddingTop: insets.top }]}>
+      {/* Light status-bar icons on the dark background */}
+      <StatusBar style="light" />
 
       {/* Screen area: everything above the bottom navigation */}
       <KeyboardAvoidingView
@@ -134,7 +155,7 @@ export default function App() {
         {activeTab === 'settings' && <SettingsScreen padding={horizontalPadding} />}
       </KeyboardAvoidingView>
 
-      <BottomNav activeTab={activeTab} onChange={setActiveTab} />
+      <BottomNav activeTab={activeTab} onChange={setActiveTab} bottomInset={insets.bottom} />
     </View>
   );
 }
@@ -143,9 +164,19 @@ export default function App() {
 /* Bottom navigation                                                   */
 /* ------------------------------------------------------------------ */
 
-function BottomNav({ activeTab, onChange }: { activeTab: Tab; onChange: (tab: Tab) => void }) {
+function BottomNav({
+  activeTab,
+  onChange,
+  bottomInset,
+}: {
+  activeTab: Tab;
+  onChange: (tab: Tab) => void;
+  bottomInset: number;
+}) {
   return (
-    <View style={styles.navBar} accessibilityRole="tablist">
+    // Bottom padding = the system navigation bar's real height + a little
+    // breathing room, so our tabs always sit fully above it.
+    <View style={[styles.navBar, { paddingBottom: bottomInset + 8 }]} accessibilityRole="tablist">
       {TABS.map((tab) => {
         const isActive = tab.key === activeTab;
         return (
@@ -296,6 +327,36 @@ function ContactsScreen({
   setContacts: Dispatch<SetStateAction<TrustedContact[]>>;
   padding: number;
 }) {
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+
+  // Which contact's three-dot menu is open, and where to draw it.
+  // null = no menu open.
+  const [menu, setMenu] = useState<{ contact: TrustedContact; top: number; right: number } | null>(
+    null,
+  );
+
+  // Open the menu next to the three-dot button that was tapped.
+  // anchor = the button's position on screen.
+  const openMenu = (contact: TrustedContact, anchor: Anchor) => {
+    // Line the menu's right edge up with the button, but never closer
+    // than 12 to the screen edge.
+    const right = Math.max(windowWidth - (anchor.x + anchor.width), 12);
+
+    // Open below the button if there's room, otherwise open above it,
+    // so the menu is never cut off at the bottom of the screen.
+    const spaceBelow = windowHeight - insets.bottom - (anchor.y + anchor.height);
+    const top =
+      spaceBelow >= MENU_HEIGHT + 12
+        ? anchor.y + anchor.height + 4
+        : anchor.y - MENU_HEIGHT - 4;
+
+    // ...and never under the status bar at the top.
+    setMenu({ contact, top: Math.max(top, insets.top + 8), right });
+  };
+
+  const closeMenu = () => setMenu(null);
+
   // Is the contact form showing?
   const [isFormOpen, setIsFormOpen] = useState(false);
 
@@ -393,15 +454,15 @@ function ContactsScreen({
     closeForm();
   };
 
-  // "Remove" on a row: ask first, then delete only if confirmed.
+  // "Delete" in the menu: ask first, then delete only if confirmed.
   const handleDelete = (contact: TrustedContact) => {
     Alert.alert(
-      'Remove trusted contact?',
+      'Delete trusted contact?',
       `${contact.name} will no longer be alerted when you use SOS.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Remove',
+          text: 'Delete',
           style: 'destructive',
           onPress: () => {
             // Keep every contact EXCEPT this one. Uses the latest list (prev)
@@ -475,34 +536,13 @@ function ContactsScreen({
             <View style={[styles.avatar, { backgroundColor: contact.tint }]}>
               <Text style={styles.avatarText}>{getInitials(contact.name)}</Text>
             </View>
+            {/* Name and phone get the full width; they wrap instead of being cut off */}
             <View style={styles.flex}>
-              <Text style={styles.bodyStrong} numberOfLines={1}>
-                {contact.name}
-              </Text>
-              <Text style={styles.bodyMuted} numberOfLines={1}>
-                {contact.relation || 'Contact'} · {contact.phone}
-              </Text>
+              <Text style={styles.bodyStrong}>{contact.name}</Text>
+              <Text style={styles.contactPhone}>{contact.phone}</Text>
+              <Text style={styles.bodyMuted}>{contact.relation || 'Contact'}</Text>
             </View>
-            <View style={styles.rowActions}>
-              <Pressable
-                onPress={() => startEdit(contact)}
-                accessibilityRole="button"
-                accessibilityLabel={`Edit ${contact.name}`}
-                hitSlop={6}
-                style={({ pressed }) => [styles.rowActionButton, pressed && styles.pressed]}
-              >
-                <Text style={styles.rowEditText}>Edit</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => handleDelete(contact)}
-                accessibilityRole="button"
-                accessibilityLabel={`Remove ${contact.name}`}
-                hitSlop={6}
-                style={({ pressed }) => [styles.rowActionButton, pressed && styles.pressed]}
-              >
-                <Text style={styles.rowRemoveText}>Remove</Text>
-              </Pressable>
-            </View>
+            <ContactMenuButton contact={contact} onOpen={openMenu} />
           </View>
         ))}
 
@@ -566,7 +606,102 @@ function ContactsScreen({
           </View>
         )}
       </View>
+
+      {/* Three-dot menu. A transparent Modal floats above everything, so the
+          menu can't be clipped by the card or the scroll area. */}
+      <Modal
+        visible={menu !== null}
+        transparent
+        animationType="fade"
+        // Cover the whole screen, so on-screen positions match exactly
+        statusBarTranslucent
+        navigationBarTranslucent
+        // Android back button closes the menu
+        onRequestClose={closeMenu}
+      >
+        {/* Tapping anywhere outside the menu closes it */}
+        <Pressable
+          style={styles.menuBackdrop}
+          onPress={closeMenu}
+          accessibilityRole="button"
+          accessibilityLabel="Close menu"
+        />
+        {menu && (
+          <View style={[styles.menu, { top: menu.top, right: menu.right }]}>
+            <Pressable
+              onPress={() => {
+                const contact = menu.contact;
+                closeMenu();
+                startEdit(contact);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Edit ${menu.contact.name}`}
+              style={({ pressed }) => [styles.menuItem, pressed && styles.menuItemPressed]}
+            >
+              <Text style={styles.menuItemText}>Edit</Text>
+            </Pressable>
+            <View style={styles.menuDivider} />
+            <Pressable
+              onPress={() => {
+                const contact = menu.contact;
+                closeMenu();
+                handleDelete(contact);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Delete ${menu.contact.name}`}
+              style={({ pressed }) => [styles.menuItem, pressed && styles.menuItemPressed]}
+            >
+              <Text style={styles.menuDeleteText}>Delete</Text>
+            </Pressable>
+          </View>
+        )}
+      </Modal>
     </ScrollView>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Three-dot (⋮) menu button for one contact row                       */
+/* ------------------------------------------------------------------ */
+
+// A button's position and size on screen.
+type Anchor = { x: number; y: number; width: number; height: number };
+
+// Two items × 48 tall + padding. Used to decide whether the menu fits below.
+const MENU_HEIGHT = 2 * 48 + 8;
+
+function ContactMenuButton({
+  contact,
+  onOpen,
+}: {
+  contact: TrustedContact;
+  onOpen: (contact: TrustedContact, anchor: Anchor) => void;
+}) {
+  // A ref is a handle to the real on-screen button, so we can ask where it is.
+  const buttonRef = useRef<HostInstance>(null);
+
+  const handlePress = () => {
+    // Measure the button's position on screen, then open the menu there.
+    buttonRef.current?.measureInWindow((x, y, width, height) => {
+      onOpen(contact, { x, y, width, height });
+    });
+  };
+
+  return (
+    <Pressable
+      ref={buttonRef}
+      onPress={handlePress}
+      accessibilityRole="button"
+      accessibilityLabel={`More options for ${contact.name}`}
+      accessibilityHint="Opens edit and delete options"
+      hitSlop={8}
+      style={({ pressed }) => [styles.menuButton, pressed && styles.menuButtonPressed]}
+    >
+      {/* Three small dots stacked vertically */}
+      <View style={styles.menuDot} />
+      <View style={styles.menuDot} />
+      <View style={styles.menuDot} />
+    </Pressable>
   );
 }
 
@@ -636,22 +771,14 @@ function SettingsScreen({ padding }: { padding: number }) {
 /* Styles                                                              */
 /* ------------------------------------------------------------------ */
 
-const cardShadow = Platform.select({
-  android: { elevation: 2 },
-  default: {
-    shadowColor: '#2F3B3D',
-    shadowOpacity: 0.06,
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 4 },
-  },
-});
+// Shadows are almost invisible on a dark background, so cards use a
+// subtle border instead to separate them from the page.
 
 const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: colors.background,
-    // Android draws edge-to-edge, so keep content clear of the status bar.
-    paddingTop: Platform.OS === 'android' ? (RNStatusBar.currentHeight ?? 24) : 48,
+    // paddingTop is set in AppContent from the real status-bar height.
   },
   flex: {
     flex: 1,
@@ -717,8 +844,10 @@ const styles = StyleSheet.create({
     color: colors.text,
     marginBottom: 20,
   },
+  // Two dim clay rings make the SOS button easy to find on a dark screen
+  // without any glow or bright colour.
   sosRingOuter: {
-    backgroundColor: '#F7EAE4',
+    backgroundColor: '#1F1613',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -730,25 +859,16 @@ const styles = StyleSheet.create({
   sosButton: {
     alignItems: 'center',
     justifyContent: 'center',
-    ...Platform.select({
-      android: { elevation: 6 },
-      default: {
-        shadowColor: colors.clayDeep,
-        shadowOpacity: 0.3,
-        shadowRadius: 12,
-        shadowOffset: { width: 0, height: 6 },
-      },
-    }),
   },
   sosText: {
     fontSize: 44,
     fontWeight: '700',
     letterSpacing: 3,
-    color: '#FFF8F3',
+    color: '#FBF3EF',
   },
   sosSubText: {
     fontSize: 13,
-    color: '#FBE9E1',
+    color: '#F0D9CF',
     marginTop: 2,
     letterSpacing: 1,
   },
@@ -783,7 +903,6 @@ const styles = StyleSheet.create({
     padding: 16,
     borderWidth: 1,
     borderColor: colors.border,
-    ...cardShadow,
   },
   cardMeta: {
     fontSize: 13,
@@ -817,8 +936,14 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.border,
   },
+  contactPhone: {
+    fontSize: 14,
+    color: colors.text,
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
+  },
   contactRowEditing: {
-    backgroundColor: colors.background,
+    backgroundColor: colors.surfaceRaised,
     borderRadius: 12,
     marginHorizontal: -8,
     paddingHorizontal: 8,
@@ -835,25 +960,61 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: colors.primary,
   },
-  rowActions: {
-    flexDirection: 'row',
+  // Three-dot button: 40×40 tap area around three small dots
+  menuButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     alignItems: 'center',
-    gap: 2,
+    justifyContent: 'center',
+    gap: 3,
   },
-  rowActionButton: {
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    borderRadius: 8,
+  menuButtonPressed: {
+    backgroundColor: colors.surfaceRaised,
   },
-  rowEditText: {
-    fontSize: 13,
+  menuDot: {
+    width: 4,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.textMuted,
+  },
+
+  // Three-dot menu popup
+  menuBackdrop: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'rgba(0, 0, 0, 0.35)',
+  },
+  menu: {
+    position: 'absolute',
+    width: 168,
+    paddingVertical: 4,
+    backgroundColor: colors.surfaceRaised,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  menuItem: {
+    height: 48,
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+  },
+  menuItemPressed: {
+    backgroundColor: colors.border,
+  },
+  menuItemText: {
+    fontSize: 15,
+    fontWeight: '500',
+    color: colors.text,
+  },
+  menuDeleteText: {
+    fontSize: 15,
     fontWeight: '600',
-    color: colors.primary,
+    color: colors.clayText,
   },
-  rowRemoveText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.clayDeep,
+  menuDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: colors.border,
+    marginHorizontal: 12,
   },
   addButton: {
     backgroundColor: colors.primarySoft,
@@ -905,7 +1066,7 @@ const styles = StyleSheet.create({
   },
   errorText: {
     fontSize: 13,
-    color: colors.clayDeep,
+    color: colors.clayText,
   },
   formActions: {
     flexDirection: 'row',
@@ -924,7 +1085,7 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
   },
   primaryButton: {
-    backgroundColor: colors.primary,
+    backgroundColor: colors.primaryStrong,
     paddingHorizontal: 18,
     paddingVertical: 10,
     borderRadius: 12,
@@ -932,7 +1093,7 @@ const styles = StyleSheet.create({
   primaryButtonText: {
     fontSize: 14,
     fontWeight: '600',
-    color: '#FFFDF9',
+    color: colors.onPrimary,
   },
 
   // History
@@ -967,9 +1128,7 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: colors.border,
     paddingTop: 8,
-    // Room for the phone's own navigation bar / gesture line below the app.
-    // Fixed value for now; see notes on safe-area handling.
-    paddingBottom: 28,
+    // paddingBottom is set in BottomNav from the real navigation-bar height.
     paddingHorizontal: 8,
   },
   navItem: {
