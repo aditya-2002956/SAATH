@@ -43,3 +43,5 @@ yarn-error.*
 # aid
 .claude/
 AGENTS.md
+
+.env
