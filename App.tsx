@@ -1,5 +1,5 @@
 import { StatusBar } from 'expo-status-bar';
-import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   Alert,
   type HostInstance,
@@ -15,7 +15,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-
+import { SOSScreen, saveContacts, loadContacts } from './src/features/sos';
 /* ------------------------------------------------------------------ */
 /* Theme                                                               */
 /* ------------------------------------------------------------------ */
@@ -120,12 +120,32 @@ function AppContent() {
 
   // Which tab is showing. Starts on Home.
   const [activeTab, setActiveTab] = useState<Tab>('home');
-
+  const [showSOS, setShowSOS] = useState(false);
   // The contacts list lives HERE (not inside the Contacts screen) so it
   // survives switching tabs, and so Home can show how many contacts exist.
   // Lives only in memory for now, so it resets when the app reloads.
-  const [contacts, setContacts] = useState<TrustedContact[]>(SAMPLE_CONTACTS);
+  const [contacts, setContacts] = useState<TrustedContact[]>([]);
+  const [contactsLoaded, setContactsLoaded] = useState(false);
+  useEffect(() => {
+    loadContacts()
+      .then((savedContacts) => {
+        setContacts(savedContacts);
+        console.log('Contacts loaded successfully:', savedContacts);
+      })
+      .catch((error) => {
+        console.error('Could not load contacts:', error);
+      })
+      .finally(() => {
+        setContactsLoaded(true);
+      });
+  }, []);
 
+  useEffect(() => {
+    if (!contactsLoaded) return; // Don't save until contacts are loaded
+    saveContacts(contacts).catch((error) => {
+      console.error('Could not save contacts:', error);
+    });
+  }, [contacts, contactsLoaded]);
   return (
     // Push content below the status bar by exactly its height.
     <View style={[styles.root, { paddingTop: insets.top }]}>
@@ -137,25 +157,46 @@ function AppContent() {
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
-        {activeTab === 'home' && (
-          <HomeScreen
-            contacts={contacts}
-            padding={horizontalPadding}
-            onOpenContacts={() => setActiveTab('contacts')}
-          />
-        )}
-        {activeTab === 'contacts' && (
-          <ContactsScreen
-            contacts={contacts}
-            setContacts={setContacts}
-            padding={horizontalPadding}
-          />
-        )}
-        {activeTab === 'history' && <HistoryScreen padding={horizontalPadding} />}
-        {activeTab === 'settings' && <SettingsScreen padding={horizontalPadding} />}
+        
+      {showSOS ? (
+        <SOSScreen
+          onBack={() => setShowSOS(false)}
+          onOpenContacts={() => {
+            setShowSOS(false);
+            setActiveTab('contacts');
+          }}
+        />
+) : (
+  <>
+    {activeTab === 'home' && (
+      <HomeScreen
+        contacts={contacts}
+        padding={horizontalPadding}
+        onOpenContacts={() => setActiveTab('contacts')}
+        onOpenSOS={() => setShowSOS(true)}
+      />
+    )}
+    {activeTab === 'contacts' && (
+      <ContactsScreen
+        contacts={contacts}
+        setContacts={setContacts}
+        padding={horizontalPadding}
+      />
+    )}
+    {activeTab === 'history' && <HistoryScreen padding={horizontalPadding} />}
+    {activeTab === 'settings' && <SettingsScreen padding={horizontalPadding} />}
+  </>
+)}
+
       </KeyboardAvoidingView>
 
-      <BottomNav activeTab={activeTab} onChange={setActiveTab} bottomInset={insets.bottom} />
+      {!showSOS && (
+  <BottomNav
+    activeTab={activeTab}
+    onChange={setActiveTab}
+    bottomInset={insets.bottom}
+  />
+)}
     </View>
   );
 }
@@ -206,10 +247,12 @@ function HomeScreen({
   contacts,
   padding,
   onOpenContacts,
+  onOpenSOS,
 }: {
   contacts: TrustedContact[];
   padding: number;
   onOpenContacts: () => void;
+  onOpenSOS: () => void;
 }) {
   const { width } = useWindowDimensions();
   // The SOS button is the hero of the screen: ~55% of the width, clamped
@@ -219,10 +262,7 @@ function HomeScreen({
 
   // UI-only placeholder. Real SOS behaviour comes in a later milestone.
   const handleSosPreview = () => {
-    Alert.alert(
-      'SOS preview',
-      'Emergency alerts are not connected yet. In a future version, holding this button will notify your trusted contacts.',
-    );
+    onOpenSOS();
   };
 
   return (
@@ -405,6 +445,7 @@ function ContactsScreen({
   };
 
   const handleSave = () => {
+    console.log("Save button pressed");
     const trimmedName = name.trim();
     const trimmedRelation = relation.trim();
     const trimmedPhone = phone.trim();
@@ -448,6 +489,7 @@ function ContactsScreen({
         tint: AVATAR_TINTS[contacts.length % AVATAR_TINTS.length],
       };
       setContacts([...contacts, newContact]);
+      console.log('NEW CONTACT:', newContact);
     }
 
     // 4. Clear and close the form.
