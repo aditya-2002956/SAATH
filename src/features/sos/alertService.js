@@ -1,10 +1,21 @@
+
 import { supabase } from '../../lib/supabase';
 
-// Database logging. Errors are returned as false so they never block an emergency.
+// Save an SOS alert to Supabase.
 export async function saveAlert(alert) {
   try {
-    const { data } = await supabase.auth.getSession();
-    if (!data.session) return false;
+    const { data, error: sessionError } = await supabase.auth.getSession();
+
+    if (sessionError) {
+      console.error('Session error:', sessionError.message);
+      return false;
+    }
+
+    if (!data.session) {
+      console.log('SOS alert not saved: user is not logged in yet.');
+      return false;
+    }
+
     const { error } = await supabase.from('sos_alerts').upsert({
       id: alert.id,
       user_id: data.session.user.id,
@@ -14,12 +25,20 @@ export async function saveAlert(alert) {
       latitude: alert.point?.latitude ?? null,
       longitude: alert.point?.longitude ?? null,
     });
-    return !error;
-  } catch (e) {
+
+    if (error) {
+      console.error('Could not save SOS alert:', error.message);
+      return false;
+    }
+
+    return true;
+  } catch (error) {
+    console.error('Unexpected SOS alert error:', error);
     return false;
   }
 }
 
+// Save GPS location updates to Supabase.
 export async function saveLocation(alert, point, isActive) {
   try {
     const row = {
@@ -28,14 +47,31 @@ export async function saveLocation(alert, point, isActive) {
       longitude: point.longitude,
       accuracy: point.accuracy,
     };
-    let { error } = await supabase.from('sos_locations').insert(row);
-    // If the alert was created while offline, create it now and retry once.
-    // isActive() stops a late retry from re-opening an alert that has ended.
-    if (error && isActive() && (await saveAlert(alert))) {
-      ({ error } = await supabase.from('sos_locations').insert(row));
+
+    const { error } = await supabase.from('sos_locations').insert(row);
+
+    if (error) {
+      console.error('Could not save location:', error.message);
+
+      if (isActive() && (await saveAlert(alert))) {
+        const { error: retryError } = await supabase
+          .from('sos_locations')
+          .insert(row);
+
+        if (retryError) {
+          console.error('Location retry failed:', retryError.message);
+          return false;
+        }
+
+        return true;
+      }
+
+      return false;
     }
-    return !error;
-  } catch (e) {
+
+    return true;
+  } catch (error) {
+    console.error('Unexpected location error:', error);
     return false;
   }
 }
