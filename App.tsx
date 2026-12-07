@@ -130,7 +130,7 @@ function AppContent() {
     loadContacts()
       .then((savedContacts) => {
         setContacts(savedContacts);
-        console.log('Contacts loaded successfully:', savedContacts);
+        
       })
       .catch((error) => {
         console.error('Could not load contacts:', error);
@@ -445,7 +445,6 @@ function ContactsScreen({
   };
 
   const handleSave = () => {
-    console.log("Save button pressed");
     const trimmedName = name.trim();
     const trimmedRelation = relation.trim();
     const trimmedPhone = phone.trim();
@@ -489,7 +488,7 @@ function ContactsScreen({
         tint: AVATAR_TINTS[contacts.length % AVATAR_TINTS.length],
       };
       setContacts([...contacts, newContact]);
-      console.log('NEW CONTACT:', newContact);
+      
     }
 
     // 4. Clear and close the form.
