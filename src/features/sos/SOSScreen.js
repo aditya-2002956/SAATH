@@ -48,6 +48,8 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
               <Text style={styles.body}>
                 {alert.smsResult === 'sent'
                   ? 'SMS sent.'
+                  : alert.smsResult === 'failed'
+                  ? 'The SMS app could not be opened. Your contacts have not been messaged.'
                   : 'Check your SMS app: the message goes only after you press Send.'}
               </Text>
               {alert.contacts.map((c) => (
