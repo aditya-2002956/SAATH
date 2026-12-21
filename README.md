@@ -1,4 +1,3 @@
-# SAATH
 # SAFE//NET — Women's Safety & Emergency Assistance
 
 > **Plan with context. Check in with confidence. Reach help faster.**
