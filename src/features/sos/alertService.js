@@ -1,6 +1,7 @@
 import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../../lib/supabase';
+import { queuePoint, uploadPoints } from './pointQueue';
 
 // Database logging for SOS alerts, with offline recovery.
 // Nothing here ever throws: a failed database write must never block an
@@ -24,6 +25,8 @@ import { supabase } from '../../lib/supabase';
 //     or overwritten to make room. It is only updated if this phone already
 //     knows it ended (then with its real status and end time). Otherwise the
 //     new alert waits on the phone and is retried until the database allows it.
+//  8. Location points of an alert that is still waiting are kept on the phone
+//     (pointQueue.js) and uploaded after the alert, under the same owner.
 //  No SMS is ever sent from here.
 //
 // writeAlert() results:
@@ -47,6 +50,7 @@ const OWNERS_KEY = 'saath.sosAlertOwners'; // alert id -> user id (or null)
 const LAST_USER_KEY = 'saath.sosLastUserId'; // only the user id, never tokens
 const RETRY_DELAYS_MS = [15_000, 30_000, 60_000, 120_000, 300_000];
 const SAVED = { ok: true, kind: 'saved' };
+const USER_LIMIT_MS = 2000;
 
 // Developer-only warning. Logs the alert id and the error's code/message,
 // never the location, phone numbers or login tokens.
@@ -97,10 +101,59 @@ let lastUserId; // undefined = not loaded yet, null = signed out
 let owners = {}; // alert id -> user id who created it (null = nobody signed in)
 const ownerLookups = new Map();
 
+const userListeners = new Set();
+const saveListeners = new Set();
+
+/** Calls `listener` when someone else signs in, or the user signs out. */
+export function onUserChange(listener) {
+  userListeners.add(listener);
+}
+
+/** Calls `listener` when an alert was saved, or started or stopped waiting. */
+export function onSaveChange(listener) {
+  saveListeners.add(listener);
+}
+const saveChanged = () => saveListeners.forEach((listener) => listener());
+
+let userConfirmed = false; // Supabase has told us who is signed in
+let userGuessed = false; // someone was given the last known user before that
+
 function rememberUser(id) {
+  // Learning at startup who is signed in is not a change, unless the last
+  // known user was already used and turns out to be wrong.
+  const known = userConfirmed || userGuessed;
+  userConfirmed = true;
   if (lastUserId === id) return;
   lastUserId = id;
   persistUser();
+  if (known) userListeners.forEach((listener) => listener());
+}
+
+/** The last user known to be signed in, right away. undefined: not known yet. */
+export const lastKnownUserId = () => lastUserId ?? (userConfirmed ? null : undefined);
+
+/** The signed-in user's id, or null. Never waits long, e.g. while offline. */
+export async function currentUserId() {
+  await ensureLoaded();
+  let timer;
+  const limit = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(lastUserId ?? null), USER_LIMIT_MS);
+  });
+  const id = await Promise.race([signedInUserId(), limit]);
+  clearTimeout(timer);
+  if (!userConfirmed) userGuessed = true;
+  return id;
+}
+
+/**
+ * Who an alert belongs to: a user id, null (created while signed out) or
+ * undefined (never recorded). Throws if the phone's storage can't be read,
+ * because then nobody can say.
+ */
+export async function ownerOf(id) {
+  if (id in owners) return owners[id];
+  if (!(await ensureLoaded())) throw new Error('alert owners could not be read');
+  return ownerLookups.has(id) ? ownerLookups.get(id) : owners[id];
 }
 
 // The user signed in on this phone right now. If the login could not be
@@ -121,6 +174,32 @@ async function signedInUserId() {
   }
 }
 
+/**
+ * Who is signed in at this very moment: a user id, null (nobody), or a promise
+ * of it if the app has only just started.
+ */
+export const userRightNow = () => (userConfirmed ? (lastUserId ?? null) : signedInUserId());
+
+/**
+ * Fix the owner of a new SOS. `owner` is userRightNow() from when SOS was
+ * pressed, so someone who signs in after that can never become its owner.
+ */
+export function noteOwner(id, owner) {
+  if (owner instanceof Promise) lookUpOwner(id, owner);
+  else owners[id] = owner;
+}
+
+function lookUpOwner(id, user = signedInUserId()) {
+  const lookup = user.then((userId) => {
+    if (!(id in owners)) owners[id] = userId ?? null; // null = nobody signed in
+    ownerLookups.delete(id);
+    persist();
+    return owners[id];
+  });
+  ownerLookups.set(id, lookup);
+  return lookup;
+}
+
 // The owner is fixed once and never changes, not even to make an upload
 // succeed. It is only looked up when an SOS is first created
 // (assignIfUnknown). An alert whose owner was never recorded (e.g. restored
@@ -138,14 +217,7 @@ async function ownerFor(id, { assignIfUnknown = false } = {}) {
     persist();
     return null;
   }
-  const lookup = signedInUserId().then((userId) => {
-    if (!(id in owners)) owners[id] = userId ?? null; // null = nobody signed in
-    ownerLookups.delete(id);
-    persist();
-    return owners[id];
-  });
-  ownerLookups.set(id, lookup);
-  return lookup;
+  return lookUpOwner(id);
 }
 
 // One database write for one alert. No queue, no retry: callers handle that.
@@ -379,6 +451,7 @@ async function remember(alert) {
   if (alert.status === 'active' && endedIds.has(alert.id)) return true;
   pending[alert.id] = toSnapshot(alert);
   parked.delete(alert.id); // a new version gets a fresh try
+  saveChanged();
   return persist();
 }
 
@@ -392,7 +465,8 @@ function forget(id, snapshot) {
   persist();
 }
 
-const hasRetryable = () => Object.keys(pending).some((id) => !parked.has(id));
+let pointsNeedRetry = false; // uploading waiting points failed for a temporary reason
+const hasRetryable = () => pointsNeedRetry || Object.keys(pending).some((id) => !parked.has(id));
 
 /* ------------------------------------------------------------------ */
 /* Another alert is still active in the database                       */
@@ -405,11 +479,14 @@ const hasRetryable = () => Object.keys(pending).some((id) => !parked.has(id));
 // and end time are saved. In every other case (another phone's genuine SOS,
 // an alert whose state we don't know, a newer alert) it is left exactly as
 // it is, and `alert` stays pending to be retried later.
+// Those others are noted in `blockers`, so the user can decide about them.
 // Returns true if something was cleared, so trying again now makes sense.
+const blockers = new Map(); // waiting alert id -> [{ id, startedAt }] still active
+
 async function settleActiveConflict(alert, owner) {
   const { data: others, error } = await supabase
     .from('sos_alerts')
-    .select('id')
+    .select('id, started_at')
     .eq('user_id', owner)
     .eq('status', 'active')
     .neq('id', alert.id);
@@ -418,6 +495,7 @@ async function settleActiveConflict(alert, owner) {
     return false;
   }
   let cleared = false;
+  const stillOpen = [];
   for (const other of others ?? []) {
     const local = pending[other.id];
     if (local && local.status !== 'active' && owners[other.id] === owner) {
@@ -429,8 +507,10 @@ async function settleActiveConflict(alert, owner) {
       }
     } else {
       warn('another SOS is still active in the database; leaving it untouched', other);
+      stillOpen.push({ id: other.id, startedAt: other.started_at });
     }
   }
+  blockers.set(alert.id, stillOpen);
   return cleared;
 }
 
@@ -482,6 +562,12 @@ function flush(id) {
 
     if (result.ok) {
       forget(id, snapshot);
+      blockers.delete(id);
+      sendWaitingPoints(); // not awaited: alerts go first
+      if (snapshot.status !== 'active' && blockers.size) {
+        // This one may have been in the way of another alert: try that now.
+        setTimeout(() => retryPendingSaves({ includeParked: false }), 0);
+      }
     } else if (result.retryable) {
       scheduleRetry();
     } else {
@@ -489,6 +575,7 @@ function flush(id) {
       warn(`alert kept on the phone (${result.kind}); will try again when the app reopens or someone signs in`, snapshot);
     }
     if (!hasRetryable()) resetRetries();
+    saveChanged();
     return result;
   });
   queued.set(id, run);
@@ -534,8 +621,21 @@ export async function retryPendingSaves({ includeParked = true } = {}) {
   retryTimer = null;
   if (includeParked) parked.clear();
   const ids = Object.keys(pending).filter((id) => !parked.has(id)).sort(saveOrder);
-  if (ids.length === 0) resetRetries();
+  if (!hasRetryable()) resetRetries();
   await Promise.all(ids.map(flush));
+  await sendWaitingPoints();
+}
+
+// Upload location points whose alert has been saved by now, only while the
+// alert's own owner is signed in.
+async function sendWaitingPoints() {
+  const error = await uploadPoints(supabase, async (id, owner) => {
+    if (!storageReady || pending[id] || !owner) return false;
+    const { data } = await supabase.auth.getSession();
+    return data?.session?.user.id === owner;
+  });
+  pointsNeedRetry = !!error && isTemporary(error);
+  if (pointsNeedRetry) scheduleRetry();
 }
 
 // Coming back to the app is a good moment to try again (the network may
@@ -594,6 +694,51 @@ export async function resumeAlertSave(alert) {
   return flush(alert.id);
 }
 
+/** True while the newest version of this alert is not in the database yet. */
+export const isWaiting = (id) => !!pending[id];
+
+/** True if this alert has no owner. It is never uploaded, whoever signs in. */
+export const isOwnerless = (id) => owners[id] === null;
+
+/** Other active alerts that keep this one out of the database. */
+export const getBlockers = (id) => (pending[id] && blockers.get(id)) || [];
+
+/** True if alerts of this user are not in the database yet. */
+export async function hasWaitingAlerts(userId) {
+  if (!(await ensureLoaded())) return true; // can't tell: assume the worst
+  return !!userId && Object.keys(pending).some((id) => owners[id] === userId);
+}
+
+/**
+ * End an alert that is active in the database but not on this phone. Only
+ * after the user confirmed it. It must be in the way of `waitingId`, belong to
+ * the same, signed-in user, and still be active: one that has ended by now
+ * keeps its real end. Resolves to true once the database has accepted it.
+ */
+export async function stopOpenAlert(waitingId, id) {
+  try {
+    const owner = owners[waitingId];
+    const { data } = await supabase.auth.getSession();
+    if (!owner || data?.session?.user.id !== owner) return false;
+    if (!getBlockers(waitingId).some((alert) => alert.id === id)) return false;
+    const { error } = await supabase
+      .from('sos_alerts')
+      .update({ status: 'cancelled', ended_at: new Date().toISOString() })
+      .eq('id', id)
+      .eq('user_id', owner)
+      .eq('status', 'active');
+    if (error) {
+      warn('the earlier alert could not be stopped', { id }, error);
+      return false;
+    }
+    await retryPendingSaves({ includeParked: false }); // nothing in the way now
+    return true;
+  } catch (e) {
+    warn('the earlier alert could not be stopped', { id }, e);
+    return false;
+  }
+}
+
 // Retry only when Postgres says plainly that the alert row is missing (23503).
 // 42501 is NOT treated as "missing": it can also mean not signed in, a
 // permission problem or a genuine RLS rejection, and we can't tell which.
@@ -610,8 +755,15 @@ export async function saveLocation(alert, point, isActive) {
     if (!isActive()) return false; // tracking stopped or moved to a new alert
 
     // The alert itself isn't in the database yet; this point would be
-    // rejected. Skip it quietly: the pending save is retried on its own.
-    if (pending[alert.id]) return false;
+    // rejected. Keep it on the phone; it is uploaded after the alert. (An
+    // alert created while signed out is never uploaded, so neither are its points.)
+    if (pending[alert.id]) {
+      const { latitude, longitude, accuracy } = point;
+      const owner = await ownerFor(alert.id);
+      if (owner) await queuePoint(alert.id, owner, { latitude, longitude, accuracy });
+      if (!pending[alert.id]) sendWaitingPoints(); // the alert was saved meanwhile
+      return false;
+    }
 
     const row = {
       alert_id: alert.id,

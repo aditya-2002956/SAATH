@@ -57,23 +57,73 @@ Once a contacts screen exists, also pass `onOpenContacts={() => ...navigate to i
 | Who | What to do |
 |---|---|
 | Member 1 (Home) | `<SOSButton onPress={...open the SOS screen} />` |
-| Member 1 (Login) | Use `src/lib/supabase.js`. SOS reads the logged-in session automatically |
-| Member 1 (Logout) | Call `stopTracking()`, `clearContactsCache()` and `AsyncStorage.removeItem('saath.activeAlert')` |
-| Contacts screen owner (agree who) | Read/write table `emergency_contacts`; call `loadContacts()` after changes |
+| Member 1 (Login) | Use `src/lib/supabase.js`. SOS reads the logged-in session automatically. Check for an active SOS before login, see "Login and logout" below |
+| Member 1 (Logout) | Call `clearSOSOnLogout()` before signing out, see "Login and logout" below |
+| Contacts screen owner (agree who) | Contacts are stored on this phone only (`readContacts()`, `saveContacts()`). The table `emergency_contacts` is not used by the app yet |
 | Member 3 (Maps) | Read `sos_alerts` and `sos_locations` (latitude, longitude, recorded_at) |
 
-Data flow: SOS button > confirm > contacts (Supabase, else phone copy) + GPS > SMS app >
+### Login and logout: to be done by the authentication teammate (Member 1)
+Login and logout are not built yet, and the SOS module does not do them. The authentication
+teammate owns this integration. This is what the SOS module needs from it.
+
+**Before login: check for an active SOS.** Before any call that can sign someone in, look at
+`status` from `useSOS()`. There is no separate function for this.
+
+| `status` | What to do |
+|---|---|
+| `ready` | No SOS is running on this phone that the app can show. Login can go ahead |
+| `loading` | Wait: a saved SOS may still be loading |
+| `sending`, `active` | Do not log in yet. Show the SOS. Only the user may stop it, on the SOS screen |
+| `ending` | Wait until the end is saved |
+
+**An SOS started while signed out has no owner.**
+- It is never given to the user who logs in later, and never uploaded under any account.
+- Someone can start an SOS while a login request is already running, so the check above is not
+  enough. If login happens anyway, the SOS MUST stay visible on Home and the SOS screen, and its
+  countdown and location tracking go on. The SOS module does this. Do not hide or reset it.
+- The screens say that it is only on this phone (`ownerless` from `useSOS()`).
+- While it is active no second SOS can be started, so nothing is online until the user has
+  stopped it and started a new one.
+- Only an SOS of a DIFFERENT account is hidden. It stays saved for its owner.
+
+**Before logout: call `clearSOSOnLogout()`** and go on only if it returns `ok: true`. Otherwise
+show its `message`. It never stops an SOS and never deletes a saved one.
+
+| `reason` | Meaning | What to do |
+|---|---|---|
+| `active-sos` | An SOS is running | Open the SOS screen. The user must stop it there. Never stop it for them |
+| `not-saved` | Stopped, but the phone could not store that yet | Keep the app open and try again |
+| `storage` | The phone's storage can't be read | Stay signed in and try again |
+| `waiting-upload` | Stopped and stored, but not online yet | Try again with a connection. If the user accepts the limitations below, `clearSOSOnLogout({ allowWaitingUploads: true })` allows it |
+
+**Logout limitations**
+- After logging out with a waiting upload, the end is sent only when the SAME user logs in on this
+  phone again. Until then the online alert can stay active. If they never do, it is never sent.
+- If only location points are still waiting, logout is allowed without a warning. They are kept
+  for their owner in the same way.
+- Offline, Supabase's default `signOut()` returns an error and the user stays signed in. With
+  `signOut({ scope: 'local' })` the user is signed out on this phone, but it can still return an
+  error. Check whether there is still a session instead of relying on the error.
+- Contacts are stored only on this phone. They are not in Supabase and not separated by user:
+  the next user of this phone sees the same contacts, and an SOS would message them. If they
+  are deleted, they are gone. How to handle this is for the authentication and contacts
+  teammates to agree. The SOS module does not decide it.
+
+**SOS storage: leave it alone.** Keys that start with `saath.` hold alerts, owners and location
+points that may still have to be uploaded. The SOS module looks after them itself.
+
+Data flow: SOS button > confirm > contacts (stored on this phone) + GPS > SMS app >
 alert saved to `sos_alerts` > location updates saved to `sos_locations`.
 
 ## 7. Test on a real phone
-Before login exists: add a teammate's number to DEV_TEST_CONTACTS in contactsService.js
-(remove it before committing). Tell them it is a test. Never test by calling 112.
+Add a teammate's number on the Contacts tab. Tell them it is a test. Never test by calling 112.
 - [ ] SOS > Cancel does nothing
 - [ ] SOS > Yes opens SMS with the right number and map link
 - [ ] Location permission denied: SMS still opens and asks the contact to call
-- [ ] Airplane mode: contacts come from the saved copy (after one logged-in load)
+- [ ] Airplane mode: the saved contacts are still there
 - [ ] "I'm safe" opens the safe message
 - [ ] Close and reopen the app during an alert, open SOS: still active
+- [ ] Signed out: the SOS says it is only on this phone
 - [ ] Logged in: rows appear in sos_alerts and sos_locations
 
 ## 8. Limitations (say these in your presentation)
@@ -82,7 +132,8 @@ Before login exists: add a teammate's number to DEV_TEST_CONTACTS in contactsSer
 - The SMS carries a one-time map link. Later positions are saved to Supabase, but contacts
   cannot view them until a viewer is built.
 - Location updates run only while the app is open in the foreground.
-- If the phone is offline when an alert ends, the database may not get the final status.
+- If the phone is offline when an alert ends, the database gets the final status later, once the
+  same user is signed in and online in SAATH again. An SOS started while signed out never gets there.
 
 ## 9. Push to GitHub (from the project root)
     git status        # .env must NOT appear in this list

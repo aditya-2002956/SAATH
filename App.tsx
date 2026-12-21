@@ -1,9 +1,11 @@
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
+  AccessibilityInfo,
   Alert,
   type HostInstance,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -15,7 +17,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { SOSScreen, saveContacts, loadContacts } from './src/features/sos';
+import { SOSScreen, saveContacts, readContacts, mergeContacts, useSOS } from './src/features/sos';
 /* ------------------------------------------------------------------ */
 /* Theme                                                               */
 /* ------------------------------------------------------------------ */
@@ -126,26 +128,46 @@ function AppContent() {
   // Lives only in memory for now, so it resets when the app reloads.
   const [contacts, setContacts] = useState<TrustedContact[]>([]);
   const [contactsLoaded, setContactsLoaded] = useState(false);
+  // The one SOS of the whole app. Using it here loads a saved SOS as soon as
+  // the app starts, whichever tab is showing. SOSScreen reads the same one.
+  const sos = useSOS();
+  const { refreshContacts } = sos;
   useEffect(() => {
-    loadContacts()
-      .then((savedContacts) => {
-        setContacts(savedContacts);
-        console.log('Contacts loaded successfully:', savedContacts);
-      })
-      .catch((error) => {
-        console.error('Could not load contacts:', error);
-      })
-      .finally(() => {
-        setContactsLoaded(true);
-      });
+    // If storage can't be read, contacts stay "not loaded" (so nothing is
+    // saved over them) and reading is tried again: 5s, 10s, 20s ... up to 60s.
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 5000;
+    const load = async () => {
+      const result = await readContacts();
+      if (cancelled) return;
+      if (!result.ok) {
+        console.error(`Saved contacts could not be read; trying again in ${delay / 1000}s`);
+        timer = setTimeout(load, delay);
+        delay = Math.min(delay * 2, 60000);
+        return;
+      }
+      // Keep any contacts added while storage could not be read.
+      setContacts((added) => mergeContacts(result.contacts, added));
+      setContactsLoaded(true);
+      // Count only: never log contact names or phone numbers.
+      console.log(`Contacts loaded successfully: ${result.contacts.length} contact(s)`);
+    };
+    load();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, []);
 
   useEffect(() => {
     if (!contactsLoaded) return; // Don't save until contacts are loaded
-    saveContacts(contacts).catch((error) => {
-      console.error('Could not save contacts:', error);
-    });
-  }, [contacts, contactsLoaded]);
+    saveContacts(contacts)
+      .then(refreshContacts) // an SOS that is running without contacts gets them
+      .catch((error) => {
+        console.error('Could not save contacts:', error);
+      });
+  }, [contacts, contactsLoaded, refreshContacts]);
   return (
     // Push content below the status bar by exactly its height.
     <View style={[styles.root, { paddingTop: insets.top }]}>
@@ -170,7 +192,9 @@ function AppContent() {
   <>
     {activeTab === 'home' && (
       <HomeScreen
+        sos={sos}
         contacts={contacts}
+        contactsUnreadable={!contactsLoaded && sos.contactsStatus === 'unreadable'}
         padding={horizontalPadding}
         onOpenContacts={() => setActiveTab('contacts')}
         onOpenSOS={() => setShowSOS(true)}
@@ -243,13 +267,27 @@ function BottomNav({
 /* Home: the SOS button, plus only the essentials                      */
 /* ------------------------------------------------------------------ */
 
+// The location line on Home. The status itself comes from useSOS, so Home and
+// the SOS screen always agree. It never says that anyone received it.
+const LOCATION_STATUS = {
+  inactive: { text: 'Location not active', note: 'Only used in an SOS', dot: colors.textMuted },
+  available: { text: 'Location available', note: 'For your SOS', dot: colors.success },
+  locating: { text: 'Getting permission or location…', note: '', dot: colors.amber },
+  lastKnown: { text: 'Last known location only', note: 'For your SOS', dot: colors.amber },
+  unavailable: { text: 'Location unavailable', note: 'SOS still active', dot: colors.clayText },
+};
+
 function HomeScreen({
+  sos,
   contacts,
+  contactsUnreadable,
   padding,
   onOpenContacts,
   onOpenSOS,
 }: {
+  sos: ReturnType<typeof useSOS>;
   contacts: TrustedContact[];
+  contactsUnreadable: boolean;
   padding: number;
   onOpenContacts: () => void;
   onOpenSOS: () => void;
@@ -260,10 +298,58 @@ function HomeScreen({
   const sosSize = Math.min(Math.max(width * 0.55, 180), 240);
   const hasContacts = contacts.length > 0;
 
-  // UI-only placeholder. Real SOS behaviour comes in a later milestone.
-  const handleSosPreview = () => {
-    onOpenSOS();
+  const { status: sosStatus, pendingConfirm, sendSOS, confirmSOS, declineSOS, resend } = sos;
+  const sosHasContacts = sos.alert?.contacts.length > 0;
+  const locationStatus = LOCATION_STATUS[sos.locationStatus];
+  const noContactsText = contactsUnreadable ? "Contacts can't be read right now" : 'No trusted contacts yet';
+
+  // Long-press starts the SOS straight away (saved, located, tracked). The
+  // SMS app opens after the 7-second "Need help?" check below: on YES, or
+  // automatically when time runs out. NO cancels the SOS.
+  const handleSosLongPress = async () => {
+    if (pendingConfirm) return; // the check is already showing
+    if (sosStatus === 'active') {
+      onOpenSOS(); // already active: show its status, never start a second one
+      return;
+    }
+    // An SOS from before a restart may have been found instead: show that one.
+    if ((await sendSOS({ askFirst: true })) === 'existing') onOpenSOS();
   };
+
+  // Seconds left, for display only. The real 7-second timer lives in useSOS,
+  // so it still runs if this screen goes away. This ticker is cleaned up.
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  useEffect(() => {
+    if (!pendingConfirm) return;
+    const tick = () =>
+      setSecondsLeft(Math.max(0, Math.ceil((pendingConfirm.deadline - Date.now()) / 1000)));
+    tick();
+    const ticker = setInterval(tick, 250);
+    return () => clearInterval(ticker);
+  }, [pendingConfirm]);
+
+  // Tell screen-reader users the check has started.
+  useEffect(() => {
+    if (pendingConfirm) {
+      AccessibilityInfo.announceForAccessibility(
+        'SOS started. Need help? It continues automatically in 7 seconds.',
+      );
+    }
+  }, [pendingConfirm]);
+
+  // When the check ends with the SOS still active (YES or time ran out), show
+  // the existing SOS screen, which displays the active alert. After NO the
+  // SOS has ended, so nothing is opened.
+  const wasConfirming = useRef(false);
+  useEffect(() => {
+    if (pendingConfirm) {
+      wasConfirming.current = true;
+      return;
+    }
+    if (!wasConfirming.current) return;
+    wasConfirming.current = false;
+    if (sosStatus === 'active') onOpenSOS();
+  }, [pendingConfirm, sosStatus, onOpenSOS]);
 
   return (
     <ScrollView
@@ -293,12 +379,12 @@ function HomeScreen({
             ]}
           >
             <Pressable
-              onLongPress={handleSosPreview}
+              onLongPress={handleSosLongPress}
               delayLongPress={800} //0.8 seconds
               //For talk back only, if used
               accessibilityRole="button"
               accessibilityLabel="SOS emergency button"
-              accessibilityHint="Press and hold to send an emergency alert. Not active in this preview."
+              accessibilityHint="Press and hold to start an SOS alert. You can cancel it within 7 seconds."
               android_ripple={{ color: colors.clayDeep, borderless: true, radius: sosSize / 2 }}
               //press response
               style={({ pressed }) => [
@@ -318,6 +404,121 @@ function HomeScreen({
           </View>
         </View>
 
+        {/* Temporary "Need help?" check, directly below the button (7 seconds) */}
+        {pendingConfirm && (
+          <View style={styles.sosConfirm}>
+            <Text style={styles.sosConfirmTitle}>Need help?</Text>
+            <Text
+              style={styles.sosConfirmCount}
+              accessibilityLabel={`${secondsLeft} seconds left, then it continues automatically`}
+            >
+              {secondsLeft}s
+            </Text>
+            <Pressable
+              onPress={confirmSOS}
+              accessibilityRole="button"
+              accessibilityLabel="Yes, I need help"
+              accessibilityHint={
+                sosHasContacts ? 'Continues the SOS and opens your SMS app' : 'Continues the SOS'
+              }
+              style={({ pressed }) => [styles.sosConfirmYes, pressed && styles.pressed]}
+            >
+              <Text style={styles.sosConfirmYesText}>YES</Text>
+            </Pressable>
+            <Pressable
+              onPress={declineSOS}
+              accessibilityRole="button"
+              accessibilityLabel="No, cancel the SOS"
+              accessibilityHint="Stops the SOS without messaging anyone"
+              style={({ pressed }) => [styles.sosConfirmNo, pressed && styles.pressed]}
+            >
+              <Text style={styles.sosConfirmNoText}>NO</Text>
+            </Pressable>
+          </View>
+        )}
+
+        {/* Stopped, but the end is not safely stored on the phone yet. */}
+        {sosStatus === 'ending' && sos.ending && (
+          <View style={styles.sosActive}>
+            <Text style={styles.sosActiveText} accessibilityLiveRegion="polite">
+              {sos.ending.failed
+                ? 'SOS stopped, but not saved on this phone yet. Keep SAATH open: trying again.'
+                : 'Stopping SOS…'}
+            </Text>
+            {sos.ending.failed && (
+              <Pressable
+                onPress={sos.retryEnding}
+                accessibilityRole="button"
+                accessibilityLabel="Try saving again"
+                style={({ pressed }) => [styles.sosConfirmNo, pressed && styles.pressed]}
+              >
+                <Text style={styles.sosConfirmNoText}>TRY AGAIN</Text>
+              </Pressable>
+            )}
+          </View>
+        )}
+
+        {/* An SOS is running (e.g. restored after a restart). Not shown during
+            the check above, so there is only ever one SOS message here. */}
+        {sosStatus === 'active' && !pendingConfirm && (
+          <View style={styles.sosActive}>
+            <Text style={styles.sosActiveText} accessibilityLiveRegion="polite">
+              {sos.notMessaged ? 'SOS active — contacts not messaged yet' : 'SOS active'}
+            </Text>
+            {sos.ownerless && (
+              <Text style={styles.sosActiveText}>
+                Only on this phone. It cannot be uploaded without an account.
+              </Text>
+            )}
+            {sos.earlierOpen.length > 0 && (
+              <Text style={styles.sosActiveText}>
+                An earlier SOS is still open. Tap VIEW SOS to see or stop it.
+              </Text>
+            )}
+            <View style={styles.sosActiveActions}>
+              <Pressable
+                onPress={onOpenSOS}
+                accessibilityRole="button"
+                accessibilityLabel="View the active SOS"
+                style={({ pressed }) => [styles.sosConfirmNo, pressed && styles.pressed]}
+              >
+                <Text style={styles.sosConfirmNoText}>VIEW SOS</Text>
+              </Pressable>
+              {sosHasContacts ? (
+                !sos.preparing && (
+                  <Pressable
+                    onPress={resend}
+                    accessibilityRole="button"
+                    accessibilityLabel="Open the SOS message in your SMS app"
+                    style={({ pressed }) => [styles.sosConfirmYes, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.sosConfirmYesText}>OPEN SMS</Text>
+                  </Pressable>
+                )
+              ) : (
+                <>
+                  <Pressable
+                    onPress={onOpenContacts}
+                    accessibilityRole="button"
+                    accessibilityLabel="Add contacts"
+                    style={({ pressed }) => [styles.sosConfirmNo, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.sosConfirmNoText}>ADD CONTACTS</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => Linking.openURL('tel:112')}
+                    accessibilityRole="button"
+                    accessibilityLabel="Call 112"
+                    style={({ pressed }) => [styles.sosConfirmYes, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.sosConfirmYesText}>CALL 112</Text>
+                  </Pressable>
+                </>
+              )}
+            </View>
+          </View>
+        )}
+
         <Text style={styles.sosFootnote}>Discreet mode · no sound or flash</Text>
       </View>
 
@@ -329,7 +530,7 @@ function HomeScreen({
           accessibilityLabel={
             hasContacts
               ? `${contacts.length} trusted contacts ready. Manage contacts.`
-              : 'No trusted contacts yet. Add a contact.'
+              : `${noContactsText}. Add a contact.`
           }
           style={({ pressed }) => [styles.statusRow, pressed && styles.pressed]}
         >
@@ -337,7 +538,7 @@ function HomeScreen({
           <Text style={[styles.bodyStrong, styles.flex]}>
             {hasContacts
               ? `${contacts.length} trusted ${contacts.length === 1 ? 'contact' : 'contacts'} ready`
-              : 'No trusted contacts yet'}
+              : noContactsText}
           </Text>
           <Text style={styles.linkText}>{hasContacts ? 'Manage ›' : 'Add ›'}</Text>
         </Pressable>
@@ -345,9 +546,9 @@ function HomeScreen({
         <View style={styles.statusDivider} />
 
         <View style={styles.statusRow}>
-          <View style={[styles.dot, { backgroundColor: colors.amber }]} />
-          <Text style={[styles.bodyStrong, styles.flex]}>Location not shared</Text>
-          <Text style={styles.cardMeta}>Asks first</Text>
+          <View style={[styles.dot, { backgroundColor: locationStatus.dot }]} />
+          <Text style={[styles.bodyStrong, styles.flex]}>{locationStatus.text}</Text>
+          <Text style={styles.cardMeta}>{locationStatus.note}</Text>
         </View>
       </View>
     </ScrollView>
@@ -489,7 +690,8 @@ function ContactsScreen({
         tint: AVATAR_TINTS[contacts.length % AVATAR_TINTS.length],
       };
       setContacts([...contacts, newContact]);
-      console.log('NEW CONTACT:', newContact);
+      // Id and count only: never log contact names or phone numbers.
+      console.log(`Contact added (id ${newContact.id}); ${contacts.length + 1} contact(s) in total`);
     }
 
     // 4. Clear and close the form.
@@ -918,6 +1120,87 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: colors.textMuted,
     marginTop: 20,
+  },
+  // Shown on Home while an SOS is running.
+  sosActive: {
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 16,
+    padding: 12,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: colors.clay,
+    backgroundColor: colors.surface,
+  },
+  sosActiveText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: colors.clayText,
+    textAlign: 'center',
+  },
+  sosActiveActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  // Compact "Need help?" row under the SOS button.
+  sosConfirm: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 16,
+    paddingVertical: 6,
+    paddingLeft: 14,
+    paddingRight: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+  },
+  sosConfirmTitle: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: colors.text,
+  },
+  sosConfirmCount: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: colors.clayText,
+    minWidth: 22,
+    fontVariant: ['tabular-nums'],
+  },
+  sosConfirmYes: {
+    minHeight: 44,
+    minWidth: 56,
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.clay,
+  },
+  sosConfirmYesText: {
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: 1,
+    color: '#FBF3EF',
+  },
+  sosConfirmNo: {
+    minHeight: 44,
+    minWidth: 56,
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surfaceRaised,
+  },
+  sosConfirmNoText: {
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: 1,
+    color: colors.text,
   },
 
   // Home essentials card

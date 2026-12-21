@@ -1,9 +1,47 @@
 import { useState } from 'react';
-import { ActivityIndicator, Linking, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert as Popup, Linking, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { colors } from '../../theme/colors';
 import SOSButton from './SOSButton';
 import { useSOS } from './useSOS';
+
+// What we really know about the SMS. Opening the SMS app is not sending, so
+// this never claims that a message was sent or delivered.
+function smsText({ alert, contactsStatus, preparing, pendingConfirm }) {
+  if (!alert.contacts.length) {
+    if (contactsStatus === 'loading') return 'Checking your emergency contacts...';
+    return contactsStatus === 'unreadable'
+      ? 'Your contacts could not be read from this phone. Nobody has been messaged yet.'
+      : 'You have no emergency contacts. Nobody has been messaged yet.';
+  }
+  if (preparing) {
+    return pendingConfirm
+      ? 'Your contacts have not been messaged yet. The SMS app opens when the countdown ends.'
+      : 'Preparing the SOS message. Your contacts have not been messaged yet.';
+  }
+  switch (alert.smsResult) {
+    case 'sent':
+      return 'Your SMS app reported the message as sent. Delivery is not confirmed.';
+    case 'opened':
+    case 'unknown':
+      return 'The SMS app was opened. SAATH cannot tell if the message was sent: check that you pressed Send.';
+    case 'cancelled':
+      return 'The message was closed without sending. Your contacts have not been messaged yet.';
+    case 'failed':
+      return 'The SMS app could not be opened. Your contacts have not been messaged yet.';
+    default:
+      return 'The SMS app has not been opened. Your contacts have not been messaged yet.';
+  }
+}
+
+const LOCATION_TEXT = {
+  available: 'Your phone has found your location.',
+  locating: 'Finding your location...',
+  lastKnown: 'Only your last known location is available.',
+  unavailable: 'Location is not available yet.',
+};
+
+const when = (startedAt) => new Date(startedAt).toLocaleString();
 
 function Button({ title, onPress, kind = 'primary' }) {
   const outline = kind === 'secondary';
@@ -25,10 +63,26 @@ function Button({ title, onPress, kind = 'primary' }) {
 }
 
 export default function SOSScreen({ onBack, onOpenContacts }) {
-  const { status, alert, contacts, sendSOS, resend, endSOS } = useSOS();
+  const sos = useSOS();
+  const { status, alert, contacts, contactsStatus, preparing, notMessaged, ending, locationStatus } = sos;
+  const { waitingUpload, ownerless, earlierOpen, stoppingEarlier } = sos;
+  const { sendSOS, resend, endSOS, retryEnding, stopEarlier } = sos;
   const [confirming, setConfirming] = useState(false);
   const count = contacts.length;
   const who = count === 0 ? 'emergency contacts' : count === 1 ? '1 emergency contact' : `${count} emergency contacts`;
+
+  // Stopping an earlier SOS always needs this second, deliberate step.
+  const confirmStopEarlier = (open) =>
+    Popup.alert(
+      'Stop the earlier SOS?',
+      `This stops the SOS started ${when(open.startedAt)}.${
+        open.onThisPhone ? '' : ' It may still be running on another phone.'
+      }\n\nThe SOS started ${when(alert.startedAt)} keeps running. Nobody is messaged.`,
+      [
+        { text: 'Keep it open', style: 'cancel' },
+        { text: 'Stop earlier SOS', style: 'destructive', onPress: () => stopEarlier(open.id) },
+      ],
+    );
 
   return (
     <SafeAreaView style={styles.screen}>
@@ -40,26 +94,75 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
           <Text style={styles.title}>Emergency SOS</Text>
         </View>
 
+        {ending && (
+          <View style={styles.notice}>
+            <Text style={styles.body} accessibilityLiveRegion="polite">
+              {ending.failed
+                ? `The SOS started ${when(ending.startedAt)} is stopped, but this is not saved on your phone yet. Keep SAATH open: it is trying again. If you close it now, the SOS may show as active next time.`
+                : 'Stopping the SOS...'}
+            </Text>
+            {ending.failed && <Button title="Try saving again" kind="secondary" onPress={retryEnding} />}
+          </View>
+        )}
+
         {status === 'active' && alert ? (
           <>
             <View style={[styles.card, { borderColor: colors.emergency }]}>
               <Text style={styles.heading}>Alert active</Text>
+              {alert.isEarlier && (
+                <Text style={styles.body}>This is an earlier SOS that was never stopped. Stop it if you no longer need it.</Text>
+              )}
               <Text style={styles.body}>Started {new Date(alert.startedAt).toLocaleTimeString()}</Text>
-              <Text style={styles.body}>
-                {alert.smsResult === 'sent'
-                  ? 'SMS sent.'
-                  : alert.smsResult === 'failed'
-                  ? 'The SMS app could not be opened. Your contacts have not been messaged.'
-                  : 'Check your SMS app: the message goes only after you press Send.'}
-              </Text>
+              <Text style={styles.body}>{smsText(sos)}</Text>
               {alert.contacts.map((c) => (
                 <Text key={c.phone} style={styles.body}>• {c.name} ({c.phone})</Text>
               ))}
-              {!alert.point && <Text style={styles.body}>Location was not available.</Text>}
+              <Text style={styles.body}>{LOCATION_TEXT[locationStatus]}</Text>
+              {ownerless ? (
+                <Text style={styles.body}>
+                  This SOS is only on this phone. It is not linked to an account, so it cannot be uploaded, even if you
+                  log in now.
+                </Text>
+              ) : (
+                waitingUpload && <Text style={styles.body}>This SOS is saved on this phone, but not online yet.</Text>
+              )}
             </View>
-            <Button title="I'm safe - tell my contacts" onPress={() => endSOS('resolved')} />
-            <Button title="Open SOS message again" kind="secondary" onPress={resend} />
-            <Button title="Stop without messaging" kind="secondary" onPress={() => endSOS('cancelled')} />
+            {earlierOpen.map((open) => (
+              <View key={open.id} style={styles.notice}>
+                <Text style={styles.heading}>An earlier SOS is still open.</Text>
+                <Text style={styles.body}>
+                  {`Started ${when(open.startedAt)}.${
+                    open.onThisPhone ? '' : ' It is not saved on this phone, so it may be running on another one.'
+                  }${waitingUpload && !ownerless ? ' Your current SOS may not go online until this one is stopped.' : ''}`}
+                </Text>
+                <Button
+                  title={stoppingEarlier ? 'Stopping...' : 'Stop the earlier SOS'}
+                  kind="secondary"
+                  onPress={() => confirmStopEarlier(open)}
+                />
+              </View>
+            ))}
+            {alert.contacts.length > 0 ? (
+              <>
+                <Button title="I'm safe - tell my contacts" onPress={() => endSOS('resolved')} />
+                {!preparing && (
+                  <Button
+                    title={notMessaged ? 'Open SOS message' : 'Open SOS message again'}
+                    kind={notMessaged ? 'danger' : 'secondary'}
+                    onPress={resend}
+                  />
+                )}
+                <Button title="Stop without messaging" kind="secondary" onPress={() => endSOS('cancelled')} />
+              </>
+            ) : (
+              <>
+                {onOpenContacts && <Button title="Add contacts" onPress={onOpenContacts} />}
+                {contactsStatus === 'unreadable' && !preparing && (
+                  <Button title="Try reading contacts again" kind="secondary" onPress={resend} />
+                )}
+                <Button title="Stop SOS" kind="secondary" onPress={() => endSOS('cancelled')} />
+              </>
+            )}
           </>
         ) : (
           <>
@@ -78,7 +181,7 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
               <Button title="Add emergency contacts" kind="secondary" onPress={onOpenContacts} />
             )}
             <View style={styles.sosArea}>
-              {status === 'ready' ? (
+              {status === 'ready' || status === 'ending' ? (
                 <>
                   <SOSButton onPress={() => setConfirming(true)} />
                   <Text style={styles.caption}>You will be asked to confirm.</Text>
@@ -87,7 +190,7 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
                 <>
                   <ActivityIndicator size="large" color={colors.emergency} />
                   <Text style={styles.caption}>
-                    {status === 'sending' ? 'Getting your location...' : 'Loading...'}
+                    {status === 'sending' ? 'Starting your SOS...' : 'Loading...'}
                   </Text>
                 </>
               )}
@@ -102,7 +205,11 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
         <View style={styles.backdrop}>
           <View style={styles.sheet}>
             <Text style={styles.title}>Send SOS?</Text>
-            <Text style={styles.body}>Your SMS app will open with the alert ready. Press Send there.</Text>
+            <Text style={styles.body}>
+              {count > 0
+                ? 'Your SMS app will open with the alert ready. Press Send there.'
+                : 'There are no contacts to message. The SOS will still start and record your location.'}
+            </Text>
             <Button
               title="Yes, send SOS"
               kind="danger"
