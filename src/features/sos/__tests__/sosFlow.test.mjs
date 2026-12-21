@@ -859,6 +859,98 @@ describe('SOS flow', { concurrency: true }, () => {
     assert.equal(b.screen().alert.id, old);
   });
 
+  // --- What the screens can tell the user -----------------------------------------
+  const kind = (w) => w.screen().outcome?.kind ?? null;
+
+  test('outcome: YES, NO, time out; cleared by the next SOS; never stored', async () => {
+    const w = await boot();
+    w.screen().sendSOS(LONG_PRESS);
+    await wait(100);
+    assert.equal(kind(w), null, 'nothing decided yet');
+    await w.screen().declineSOS();
+    await wait(100);
+    assert.deepEqual([w.screen().status, kind(w), w.opened.length, w.rows()[0].status], ['ready', 'declined', 0, 'cancelled']);
+    w.screen().sendSOS(LONG_PRESS);
+    assert.equal(kind(w), null);
+    await wait(100);
+    w.screen().confirmSOS();
+    await wait(100);
+    assert.deepEqual([kind(w), w.opened.length, w.screen().alert.smsResult], ['yes', 1, 'unknown']);
+    assert.ok(![...w.store.values()].some((v) => v.includes('outcome')));
+    await w.screen().endSOS('cancelled');
+    assert.equal(kind(w), 'notTold');
+    w.screen().sendSOS(LONG_PRESS);
+    await wait(7200);
+    assert.deepEqual([kind(w), w.opened.length, w.screen().status], ['timeout', 2, 'active']);
+  });
+
+  test('outcome: "I am safe" says to check Send, or that it was not sent; never that it was', async () => {
+    for (const [compose, expected] of [
+      [async () => ({ result: 'unknown' }), 'safeOpened'],
+      [async () => ({ result: 'cancelled' }), 'safeFailed'],
+      [async () => { throw new Error('x'); }, 'safeFailed'],
+    ]) {
+      const w = await boot();
+      w.screen().sendSOS();
+      await wait(100);
+      w.compose = compose;
+      await w.screen().endSOS('resolved');
+      await wait(100); // the upload goes on in the background
+      assert.deepEqual([kind(w), w.rows()[0].status], [expected, 'resolved']);
+    }
+  });
+
+  test('outcome: a late "I am safe" result does not show up in a new SOS', async () => {
+    const w = await boot();
+    w.screen().sendSOS();
+    await wait(100);
+    w.compose = async () => { await wait(300); throw new Error('x'); };
+    w.screen().endSOS('resolved');
+    await wait(100);
+    w.screen().sendSOS(LONG_PRESS);
+    await wait(400);
+    assert.deepEqual([w.screen().status, kind(w)], ['active', null]);
+  });
+
+  test('outcome: clearing an old message leaves a newer one, and the SOS, alone', async () => {
+    const w = await boot();
+    w.screen().sendSOS(LONG_PRESS);
+    await wait(100);
+    await w.screen().declineSOS();
+    const old = w.screen().outcome;
+    w.screen().sendSOS(LONG_PRESS);
+    await wait(100);
+    w.screen().confirmSOS();
+    await wait(100);
+    const [stored, alert] = [JSON.stringify([...w.store]), w.screen().alert];
+    w.screen().clearOutcome(old);
+    assert.equal(kind(w), 'yes');
+    w.screen().clearOutcome(w.screen().outcome);
+    assert.deepEqual([kind(w), w.screen().status, w.watching], [null, 'active', 1]);
+    assert.equal(w.screen().alert, alert);
+    assert.equal(JSON.stringify([...w.store]), stored);
+    w.kill();
+    const b = await boot({ from: w });
+    await wait(100);
+    assert.deepEqual([kind(b), b.screen().status], [null, 'active'], 'not restored; the SOS is');
+  });
+
+  test('outcome: "I am safe" result is still told if the message was cleared while the SMS app was open', async () => {
+    const w = await boot();
+    w.screen().sendSOS();
+    await wait(100);
+    let close;
+    w.compose = () => new Promise((r) => { close = r; });
+    w.screen().endSOS('resolved');
+    await wait(100);
+    const first = w.screen().outcome;
+    w.screen().clearOutcome(first);
+    close({ result: 'unknown' });
+    await wait();
+    assert.equal(kind(w), 'safeOpened');
+    assert.notEqual(w.screen().outcome, first, 'a new message with its own time');
+  });
+
   // --- Still working ----------------------------------------------------------
   test('offline SOS: owner kept across a restart, saved later; points belong to it', async () => {
     const a = await boot({ setup: (w) => { w.offline = true; } });

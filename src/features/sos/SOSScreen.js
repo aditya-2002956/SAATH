@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { ActivityIndicator, Alert as Popup, Linking, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert as Popup, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { SUCCESS_MS, useTimedMessage } from '../../lib/useAutoDismiss';
 import { colors } from '../../theme/colors';
+import { call112 } from './call112';
 import SOSButton from './SOSButton';
 import { useSOS } from './useSOS';
 
@@ -51,7 +53,7 @@ function Button({ title, onPress, kind = 'primary' }) {
       accessibilityRole="button"
       style={({ pressed }) => [
         styles.btn,
-        kind === 'primary' && { backgroundColor: colors.primary },
+        kind === 'primary' && { backgroundColor: colors.primaryStrong },
         kind === 'danger' && { backgroundColor: colors.emergency },
         outline && styles.btnOutline,
         pressed && { opacity: 0.75 },
@@ -62,33 +64,48 @@ function Button({ title, onPress, kind = 'primary' }) {
   );
 }
 
-export default function SOSScreen({ onBack, onOpenContacts }) {
+// edges: the sides that must keep clear of the system bars (default: all).
+/** @param {{ onBack: () => void, onOpenContacts?: () => void, edges?: import('react-native-safe-area-context').Edge[] }} props */
+export default function SOSScreen({ onBack, onOpenContacts, edges }) {
   const sos = useSOS();
   const { status, alert, contacts, contactsStatus, preparing, notMessaged, ending, locationStatus } = sos;
   const { waitingUpload, ownerless, earlierOpen, stoppingEarlier } = sos;
   const { sendSOS, resend, endSOS, retryEnding, stopEarlier } = sos;
   const [confirming, setConfirming] = useState(false);
+  const [earlierStopped, setEarlierStopped] = useTimedMessage(SUCCESS_MS);
   const count = contacts.length;
   const who = count === 0 ? 'emergency contacts' : count === 1 ? '1 emergency contact' : `${count} emergency contacts`;
+
+  const stopEarlierNow = async (id) => {
+    setEarlierStopped(null);
+    if (await stopEarlier(id)) setEarlierStopped({ text: 'Earlier SOS stopped' });
+  };
 
   // Stopping an earlier SOS always needs this second, deliberate step.
   const confirmStopEarlier = (open) =>
     Popup.alert(
       'Stop the earlier SOS?',
-      `This stops the SOS started ${when(open.startedAt)}.${
-        open.onThisPhone ? '' : ' It may still be running on another phone.'
-      }\n\nThe SOS started ${when(alert.startedAt)} keeps running. Nobody is messaged.`,
+      `Started ${when(open.startedAt)}.${
+        open.onThisPhone ? '' : ' It may be running on another phone.'
+      } Your current SOS keeps running.`,
       [
         { text: 'Keep it open', style: 'cancel' },
-        { text: 'Stop earlier SOS', style: 'destructive', onPress: () => stopEarlier(open.id) },
+        { text: 'Stop earlier SOS', style: 'destructive', onPress: () => stopEarlierNow(open.id) },
       ],
     );
 
+  // The contacts may have been messaged, so this is not done by one tap.
+  const confirmStop = () =>
+    Popup.alert('Stop SOS?', "Your contacts won't be told you're safe.", [
+      { text: 'Keep SOS active', style: 'cancel' },
+      { text: 'Stop SOS', style: 'destructive', onPress: () => endSOS('cancelled') },
+    ]);
+
   return (
-    <SafeAreaView style={styles.screen}>
+    <SafeAreaView style={styles.screen} edges={edges}>
       <ScrollView contentContainerStyle={styles.content}>
         <View style={styles.header}>
-          <Pressable onPress={onBack} hitSlop={12} accessibilityLabel="Back" style={styles.back}>
+          <Pressable onPress={onBack} hitSlop={12} accessibilityRole="button" accessibilityLabel="Back" style={styles.back}>
             <Text style={styles.backText}>‹</Text>
           </Pressable>
           <Text style={styles.title}>Emergency SOS</Text>
@@ -98,8 +115,8 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
           <View style={styles.notice}>
             <Text style={styles.body} accessibilityLiveRegion="polite">
               {ending.failed
-                ? `The SOS started ${when(ending.startedAt)} is stopped, but this is not saved on your phone yet. Keep SAATH open: it is trying again. If you close it now, the SOS may show as active next time.`
-                : 'Stopping the SOS...'}
+                ? `SOS from ${when(ending.startedAt)} is stopped but not saved. Keep SAATH open.`
+                : 'Stopping SOS…'}
             </Text>
             {ending.failed && <Button title="Try saving again" kind="secondary" onPress={retryEnding} />}
           </View>
@@ -127,6 +144,9 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
                 waitingUpload && <Text style={styles.body}>This SOS is saved on this phone, but not online yet.</Text>
               )}
             </View>
+            {earlierStopped && (
+              <Text style={styles.body} accessibilityLiveRegion="polite">{earlierStopped.text}</Text>
+            )}
             {earlierOpen.map((open) => (
               <View key={open.id} style={styles.notice}>
                 <Text style={styles.heading}>An earlier SOS is still open.</Text>
@@ -144,7 +164,7 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
             ))}
             {alert.contacts.length > 0 ? (
               <>
-                <Button title="I'm safe - tell my contacts" onPress={() => endSOS('resolved')} />
+                {!notMessaged && <Button title="I'm safe - tell my contacts" onPress={() => endSOS('resolved')} />}
                 {!preparing && (
                   <Button
                     title={notMessaged ? 'Open SOS message' : 'Open SOS message again'}
@@ -152,7 +172,11 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
                     onPress={resend}
                   />
                 )}
-                <Button title="Stop without messaging" kind="secondary" onPress={() => endSOS('cancelled')} />
+                {notMessaged ? (
+                  <Button title="Stop SOS" kind="secondary" onPress={() => endSOS('cancelled')} />
+                ) : (
+                  <Button title="Stop without messaging" kind="secondary" onPress={confirmStop} />
+                )}
               </>
             ) : (
               <>
@@ -190,7 +214,7 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
                 <>
                   <ActivityIndicator size="large" color={colors.emergency} />
                   <Text style={styles.caption}>
-                    {status === 'sending' ? 'Starting your SOS...' : 'Loading...'}
+                    {status === 'sending' ? 'SOS activating…' : 'Loading...'}
                   </Text>
                 </>
               )}
@@ -198,7 +222,7 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
           </>
         )}
 
-        <Button title="Call 112" kind="secondary" onPress={() => Linking.openURL('tel:112')} />
+        <Button title="Call 112" kind="secondary" onPress={call112} />
       </ScrollView>
 
       <Modal visible={confirming} transparent animationType="slide" onRequestClose={() => setConfirming(false)}>
@@ -207,8 +231,8 @@ export default function SOSScreen({ onBack, onOpenContacts }) {
             <Text style={styles.title}>Send SOS?</Text>
             <Text style={styles.body}>
               {count > 0
-                ? 'Your SMS app will open with the alert ready. Press Send there.'
-                : 'There are no contacts to message. The SOS will still start and record your location.'}
+                ? 'Press Send when your SMS app opens.'
+                : 'No contacts to message. SOS will still start.'}
             </Text>
             <Button
               title="Yes, send SOS"

@@ -1,17 +1,18 @@
-// SHARED FILE - colours from the wireframe's design page.
+// SHARED FILE - the same dark colours as in App.tsx.
 export const colors = {
-  primary: '#35666A',
-  secondary: '#89AAA6',
-  tertiary: '#B6A487',
-  background: '#F3F4F0',
-  foreground: '#263537',
-  muted: '#5A6668',
-  card: '#FFFFFF',
-  border: '#DFE1DC',
-  emergency: '#C94C4C',
-  emergencyHalo: '#F3E3E1',
-  success: '#47836A',
-  warning: '#D3A14F',
-  warningBg: '#F5EDDC',
-  tint: '#DCE7E3',
+  primary: '#8CC5BC', // text, borders
+  primaryStrong: '#2F5D62', // fill of main buttons,
+  secondary: '#8FB3A7',
+  tertiary: '#D1AE6A',
+  background: '#0D0E0F',
+  foreground: '#E8E6E3',
+  muted: '#9AA1A6',
+  card: '#17191B',
+  border: '#2A2D30',
+  emergency: '#A4604C',
+  emergencyHalo: '#33231E',
+  success: '#7FB08E',
+  warning: '#D1AE6A',
+  warningBg: '#33231E',
+  tint: '#1D3331',
 };

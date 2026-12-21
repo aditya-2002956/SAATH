@@ -1,11 +1,13 @@
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   AccessibilityInfo,
+  ActivityIndicator,
   Alert,
+  Appearance,
+  BackHandler,
   type HostInstance,
   KeyboardAvoidingView,
-  Linking,
   Modal,
   Platform,
   Pressable,
@@ -17,7 +19,28 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { SOSScreen, saveContacts, readContacts, mergeContacts, useSOS } from './src/features/sos';
+import {
+  call112,
+  HISTORY_LIMIT,
+  loadHistory,
+  onSignInChange,
+  SOSScreen,
+  saveContacts,
+  readContacts,
+  mergeContacts,
+  useSOS,
+} from './src/features/sos';
+import {
+  ACTIVATED_MS,
+  ERROR_MS,
+  SUCCESS_MS,
+  useAutoDismiss,
+  useTimedMessage,
+} from './src/lib/useAutoDismiss';
+
+// The app is always dark, so the phone's own popups should be too.
+if (Platform.OS !== 'web') Appearance.setColorScheme('dark');
+
 /* ------------------------------------------------------------------ */
 /* Theme                                                               */
 /* ------------------------------------------------------------------ */
@@ -122,7 +145,6 @@ function AppContent() {
 
   // Which tab is showing. Starts on Home.
   const [activeTab, setActiveTab] = useState<Tab>('home');
-  const [showSOS, setShowSOS] = useState(false);
   // The contacts list lives HERE (not inside the Contacts screen) so it
   // survives switching tabs, and so Home can show how many contacts exist.
   // Lives only in memory for now, so it resets when the app reloads.
@@ -132,6 +154,62 @@ function AppContent() {
   // the app starts, whichever tab is showing. SOSScreen reads the same one.
   const sos = useSOS();
   const { refreshContacts } = sos;
+  // The SOS screen opens only through VIEW SOS, for that one SOS. Once it has
+  // ended the ids no longer match, so Home is showing again by itself.
+  const [viewedSosId, setViewedSosId] = useState<string | null>(null);
+  const showSOS = viewedSosId !== null && sos.status === 'active' && sos.alert?.id === viewedSosId;
+
+  // Android Back: from the SOS screen or another tab to Home. On Home it does
+  // what it always does (leaves the app).
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    const back = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (showSOS) setViewedSosId(null);
+      else if (activeTab !== 'home') setActiveTab('home');
+      else return false;
+      return true;
+    });
+    return () => back.remove();
+  }, [showSOS, activeTab]);
+
+  // What to tell the user about saving a change to the contacts.
+  const [contactsSave, setContactsSave] = useState<ContactsSave>(null);
+  const changeToSave = useRef(''); // e.g. "Contact saved."; '' = nothing to tell
+  const [saveAttempt, setSaveAttempt] = useState(0); // +1 = try saving again
+  const handleContactsChanged = useCallback((done: string) => {
+    changeToSave.current = done;
+    setContactsSave({ kind: 'saving' });
+  }, []);
+  const clearContactsSave = useCallback(() => setContactsSave(null), []);
+  const contactsOpen = useRef(false);
+  useEffect(() => {
+    contactsOpen.current = activeTab === 'contacts';
+  }, [activeTab]);
+
+  // "Saved" goes away by itself. "Saving…" stays until it is done, and "not
+  // saved" until the user has tried again or dismissed it.
+  const dismissContactsSave = useCallback(
+    (old: ContactsSave) => setContactsSave((now) => (now === old ? null : now)),
+    [],
+  );
+  useAutoDismiss(
+    activeTab === 'contacts' && contactsSave?.kind === 'saved' ? contactsSave : null,
+    SUCCESS_MS,
+    dismissContactsSave,
+  );
+  // While "Stopping SOS…" is shown the outcome is not, so its time starts later.
+  useAutoDismiss(
+    sos.status === 'ending' && !sos.ending?.failed ? null : sos.outcome,
+    sos.outcome ? OUTCOMES[sos.outcome.kind].ms : 0,
+    sos.clearOutcome,
+  );
+
+  // Leaving Home also ends its message about the last SOS. (The Contacts
+  // screen clears its own when it closes.) The SOS itself is not touched.
+  const openTab = (tab: Tab) => {
+    if (activeTab === 'home' && tab !== 'home') sos.clearOutcome(sos.outcome);
+    setActiveTab(tab);
+  };
   useEffect(() => {
     // If storage can't be read, contacts stay "not loaded" (so nothing is
     // saved over them) and reading is tried again: 5s, 10s, 20s ... up to 60s.
@@ -162,12 +240,27 @@ function AppContent() {
 
   useEffect(() => {
     if (!contactsLoaded) return; // Don't save until contacts are loaded
+    let newest = true; // only the newest save is reported
+    // "Saved" is not news any more once the screen is closed; a failure is.
+    const report = (result: ContactsSave) => {
+      if (!newest || !changeToSave.current) return;
+      setContactsSave(result?.kind === 'saved' && !contactsOpen.current ? null : result);
+    };
     saveContacts(contacts)
-      .then(refreshContacts) // an SOS that is running without contacts gets them
+      .then(() => {
+        report({ kind: 'saved', text: changeToSave.current });
+        if (newest) changeToSave.current = '';
+        return refreshContacts(); // an SOS that is running without contacts gets them
+      })
       .catch((error) => {
         console.error('Could not save contacts:', error);
+        report({ kind: 'failed' });
       });
-  }, [contacts, contactsLoaded, refreshContacts]);
+    return () => {
+      newest = false;
+    };
+  }, [contacts, contactsLoaded, refreshContacts, saveAttempt]);
+  const contactsUnreadable = !contactsLoaded && sos.contactsStatus === 'unreadable';
   return (
     // Push content below the status bar by exactly its height.
     <View style={[styles.root, { paddingTop: insets.top }]}>
@@ -182,10 +275,12 @@ function AppContent() {
         
       {showSOS ? (
         <SOSScreen
-          onBack={() => setShowSOS(false)}
+          // AppContent already keeps clear of the status bar at the top
+          edges={['left', 'right', 'bottom']}
+          onBack={() => setViewedSosId(null)}
           onOpenContacts={() => {
-            setShowSOS(false);
-            setActiveTab('contacts');
+            setViewedSosId(null);
+            openTab('contacts');
           }}
         />
 ) : (
@@ -194,16 +289,27 @@ function AppContent() {
       <HomeScreen
         sos={sos}
         contacts={contacts}
-        contactsUnreadable={!contactsLoaded && sos.contactsStatus === 'unreadable'}
+        contactsUnreadable={contactsUnreadable}
         padding={horizontalPadding}
-        onOpenContacts={() => setActiveTab('contacts')}
-        onOpenSOS={() => setShowSOS(true)}
+        onOpenContacts={() => openTab('contacts')}
+        onOpenSOS={() => {
+          sos.clearOutcome(sos.outcome);
+          setViewedSosId(sos.alert?.id ?? null);
+        }}
       />
     )}
     {activeTab === 'contacts' && (
       <ContactsScreen
         contacts={contacts}
         setContacts={setContacts}
+        contactsUnreadable={contactsUnreadable}
+        saveStatus={contactsSave}
+        onContactsChanged={handleContactsChanged}
+        onClearMessage={clearContactsSave}
+        onRetrySave={() => {
+          setContactsSave({ kind: 'saving' });
+          setSaveAttempt((n) => n + 1);
+        }}
         padding={horizontalPadding}
       />
     )}
@@ -214,10 +320,11 @@ function AppContent() {
 
       </KeyboardAvoidingView>
 
+      {activeTab !== 'home' && !showSOS && <SosStrip sos={sos} onOpenHome={() => setActiveTab('home')} />}
       {!showSOS && (
   <BottomNav
     activeTab={activeTab}
-    onChange={setActiveTab}
+    onChange={openTab}
     bottomInset={insets.bottom}
   />
 )}
@@ -264,6 +371,80 @@ function BottomNav({
 }
 
 /* ------------------------------------------------------------------ */
+/* What the app says about the SOS (Home and the strip on other tabs)  */
+/* ------------------------------------------------------------------ */
+
+type SOS = ReturnType<typeof useSOS>;
+
+// The lasting status of the active SOS, shown for as long as it runs. Opening
+// the SMS app is not sending: never say that a message was sent or delivered.
+function activeSosText({ alert, preparing, notMessaged }: SOS) {
+  if (alert?.contacts.length > 0 && preparing) return 'SOS active. Opening SMS…';
+  if (notMessaged) return 'SOS active — contacts not messaged yet';
+  if (alert?.smsResult === 'sent') return 'SOS active. SMS reported as sent.';
+  return 'SOS active. Check you pressed Send.';
+}
+
+// Short messages about what was just decided. They only tell; the SOS and the
+// SMS never wait for them.
+type OutcomeKind = NonNullable<SOS['outcome']>['kind'];
+const OUTCOMES: Record<OutcomeKind, { text: string; ms: number }> = {
+  yes: { text: 'SOS activated', ms: ACTIVATED_MS },
+  timeout: { text: 'SOS activated', ms: ACTIVATED_MS },
+  declined: { text: 'SOS cancelled', ms: SUCCESS_MS },
+  notMessaged: { text: 'SOS stopped', ms: SUCCESS_MS },
+  notTold: { text: 'SOS stopped', ms: SUCCESS_MS },
+  safeOpened: { text: 'SOS stopped. Check you pressed Send.', ms: ERROR_MS },
+  safeFailed: { text: 'SOS stopped. "I am safe" SMS not sent.', ms: ERROR_MS },
+};
+
+// The message to show now, if any. about: the active SOS, or one that ended.
+function outcomeText(sos: SOS, about: 'active' | 'ended') {
+  const { outcome, alert } = sos;
+  if (!outcome || (about === 'active') !== (outcome.id === alert?.id)) return undefined;
+  return OUTCOMES[outcome.kind].text;
+}
+
+// Seconds left in the "Need help?" check, for display only. The real 7-second
+// timer lives in useSOS, so it still runs if this goes away.
+function useSecondsLeft(pendingConfirm: SOS['pendingConfirm']) {
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  useEffect(() => {
+    if (!pendingConfirm) return;
+    const tick = () =>
+      setSecondsLeft(Math.max(0, Math.ceil((pendingConfirm.deadline - Date.now()) / 1000)));
+    tick();
+    const ticker = setInterval(tick, 250);
+    return () => clearInterval(ticker);
+  }, [pendingConfirm]);
+  return secondsLeft;
+}
+
+// Above the bottom navigation on the other tabs, while there is an SOS.
+function SosStrip({ sos, onOpenHome }: { sos: SOS; onOpenHome: () => void }) {
+  const secondsLeft = useSecondsLeft(sos.pendingConfirm);
+  let text = '';
+  if (sos.pendingConfirm) text = `SOS continues in ${secondsLeft}s`;
+  else if (sos.status === 'sending') text = 'SOS activating…';
+  else if (sos.status === 'active') text = outcomeText(sos, 'active') ?? activeSosText(sos);
+  else if (sos.status === 'ending') {
+    text = sos.ending?.failed ? 'SOS stopped but not saved. Keep SAATH open.' : 'Stopping SOS…';
+  }
+  if (!text) return null;
+  return (
+    <Pressable
+      onPress={onOpenHome}
+      accessibilityRole="button"
+      accessibilityLabel={`${text} Return to Home`}
+      style={({ pressed }) => [styles.sosStrip, pressed && styles.pressed]}
+    >
+      <Text style={[styles.sosStripText, styles.flex]}>{text}</Text>
+      <Text style={styles.linkText}>Home ›</Text>
+    </Pressable>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Home: the SOS button, plus only the essentials                      */
 /* ------------------------------------------------------------------ */
 
@@ -285,7 +466,7 @@ function HomeScreen({
   onOpenContacts,
   onOpenSOS,
 }: {
-  sos: ReturnType<typeof useSOS>;
+  sos: SOS;
   contacts: TrustedContact[];
   contactsUnreadable: boolean;
   padding: number;
@@ -306,27 +487,25 @@ function HomeScreen({
   // Long-press starts the SOS straight away (saved, located, tracked). The
   // SMS app opens after the 7-second "Need help?" check below: on YES, or
   // automatically when time runs out. NO cancels the SOS.
-  const handleSosLongPress = async () => {
-    if (pendingConfirm) return; // the check is already showing
-    if (sosStatus === 'active') {
-      onOpenSOS(); // already active: show its status, never start a second one
-      return;
-    }
-    // An SOS from before a restart may have been found instead: show that one.
-    if ((await sendSOS({ askFirst: true })) === 'existing') onOpenSOS();
+  // If an SOS is already active (or is found from before a restart), no second
+  // one is started. Home stays open and shows its status below the button.
+  const handleSosLongPress = () => {
+    setHoldHint(null);
+    if (pendingConfirm || sosStatus === 'active') return;
+    sendSOS({ askFirst: true });
   };
 
-  // Seconds left, for display only. The real 7-second timer lives in useSOS,
-  // so it still runs if this screen goes away. This ticker is cleaned up.
-  const [secondsLeft, setSecondsLeft] = useState(0);
-  useEffect(() => {
-    if (!pendingConfirm) return;
-    const tick = () =>
-      setSecondsLeft(Math.max(0, Math.ceil((pendingConfirm.deadline - Date.now()) / 1000)));
-    tick();
-    const ticker = setInterval(tick, 250);
-    return () => clearInterval(ticker);
-  }, [pendingConfirm]);
+  // A short tap does nothing on purpose; say what to do instead.
+  const [holdHint, setHoldHint] = useTimedMessage<{ text: string }>(SUCCESS_MS);
+  const handleSosTap = () => {
+    if (sosStatus !== 'ready' && sosStatus !== 'ending') return;
+    sos.clearOutcome(sos.outcome);
+    setHoldHint({ text: 'Hold to start SOS' });
+  };
+
+  const secondsLeft = useSecondsLeft(pendingConfirm);
+  // Shown for a moment (see AppContent). "Stopping SOS…" comes first.
+  const endedText = sosStatus !== 'ending' || sos.ending?.failed ? outcomeText(sos, 'ended') : undefined;
 
   // Tell screen-reader users the check has started.
   useEffect(() => {
@@ -336,20 +515,6 @@ function HomeScreen({
       );
     }
   }, [pendingConfirm]);
-
-  // When the check ends with the SOS still active (YES or time ran out), show
-  // the existing SOS screen, which displays the active alert. After NO the
-  // SOS has ended, so nothing is opened.
-  const wasConfirming = useRef(false);
-  useEffect(() => {
-    if (pendingConfirm) {
-      wasConfirming.current = true;
-      return;
-    }
-    if (!wasConfirming.current) return;
-    wasConfirming.current = false;
-    if (sosStatus === 'active') onOpenSOS();
-  }, [pendingConfirm, sosStatus, onOpenSOS]);
 
   return (
     <ScrollView
@@ -379,6 +544,7 @@ function HomeScreen({
             ]}
           >
             <Pressable
+              onPress={handleSosTap}
               onLongPress={handleSosLongPress}
               delayLongPress={800} //0.8 seconds
               //For talk back only, if used
@@ -403,6 +569,29 @@ function HomeScreen({
             </Pressable>
           </View>
         </View>
+
+        {holdHint && (
+          <Text style={styles.sosHint} accessibilityLiveRegion="polite">
+            {holdHint.text}
+          </Text>
+        )}
+
+        {sosStatus === 'sending' && (
+          <View style={styles.sosActive}>
+            <Text style={styles.sosActiveText} accessibilityLiveRegion="polite">
+              SOS activating…
+            </Text>
+          </View>
+        )}
+
+        {/* How the last SOS ended */}
+        {endedText && (
+          <View style={styles.sosActive}>
+            <Text style={styles.sosActiveText} accessibilityLiveRegion="polite">
+              {endedText}
+            </Text>
+          </View>
+        )}
 
         {/* Temporary "Need help?" check, directly below the button (7 seconds) */}
         {pendingConfirm && (
@@ -442,7 +631,7 @@ function HomeScreen({
           <View style={styles.sosActive}>
             <Text style={styles.sosActiveText} accessibilityLiveRegion="polite">
               {sos.ending.failed
-                ? 'SOS stopped, but not saved on this phone yet. Keep SAATH open: trying again.'
+                ? 'SOS stopped but not saved. Keep SAATH open.'
                 : 'Stopping SOS…'}
             </Text>
             {sos.ending.failed && (
@@ -463,8 +652,11 @@ function HomeScreen({
         {sosStatus === 'active' && !pendingConfirm && (
           <View style={styles.sosActive}>
             <Text style={styles.sosActiveText} accessibilityLiveRegion="polite">
-              {sos.notMessaged ? 'SOS active — contacts not messaged yet' : 'SOS active'}
+              {outcomeText(sos, 'active') ?? activeSosText(sos)}
             </Text>
+            {sos.alert?.isEarlier && (
+              <Text style={styles.sosActiveText}>This is an earlier SOS that was never stopped.</Text>
+            )}
             {sos.ownerless && (
               <Text style={styles.sosActiveText}>
                 Only on this phone. It cannot be uploaded without an account.
@@ -472,7 +664,7 @@ function HomeScreen({
             )}
             {sos.earlierOpen.length > 0 && (
               <Text style={styles.sosActiveText}>
-                An earlier SOS is still open. Tap VIEW SOS to see or stop it.
+                An earlier SOS is still open. Tap VIEW SOS.
               </Text>
             )}
             <View style={styles.sosActiveActions}>
@@ -496,25 +688,23 @@ function HomeScreen({
                   </Pressable>
                 )
               ) : (
-                <>
-                  <Pressable
-                    onPress={onOpenContacts}
-                    accessibilityRole="button"
-                    accessibilityLabel="Add contacts"
-                    style={({ pressed }) => [styles.sosConfirmNo, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.sosConfirmNoText}>ADD CONTACTS</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => Linking.openURL('tel:112')}
-                    accessibilityRole="button"
-                    accessibilityLabel="Call 112"
-                    style={({ pressed }) => [styles.sosConfirmYes, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.sosConfirmYesText}>CALL 112</Text>
-                  </Pressable>
-                </>
+                <Pressable
+                  onPress={onOpenContacts}
+                  accessibilityRole="button"
+                  accessibilityLabel="Add contacts"
+                  style={({ pressed }) => [styles.sosConfirmNo, pressed && styles.pressed]}
+                >
+                  <Text style={styles.sosConfirmNoText}>ADD CONTACTS</Text>
+                </Pressable>
               )}
+              <Pressable
+                onPress={call112}
+                accessibilityRole="button"
+                accessibilityLabel="Call 112"
+                style={({ pressed }) => [styles.sosConfirmYes, pressed && styles.pressed]}
+              >
+                <Text style={styles.sosConfirmYesText}>CALL 112</Text>
+              </Pressable>
             </View>
           </View>
         )}
@@ -559,13 +749,26 @@ function HomeScreen({
 /* Contacts: list, add, edit and delete (same logic as before)         */
 /* ------------------------------------------------------------------ */
 
+// Saving the last change on the phone. null = nothing to tell.
+type ContactsSave = { kind: 'saving' } | { kind: 'saved'; text: string } | { kind: 'failed' } | null;
+
 function ContactsScreen({
   contacts,
   setContacts,
+  contactsUnreadable,
+  saveStatus,
+  onContactsChanged,
+  onClearMessage,
+  onRetrySave,
   padding,
 }: {
   contacts: TrustedContact[];
   setContacts: Dispatch<SetStateAction<TrustedContact[]>>;
+  contactsUnreadable: boolean;
+  saveStatus: ContactsSave;
+  onContactsChanged: (done: string) => void; // done: what to say once it is saved
+  onClearMessage: () => void;
+  onRetrySave: () => void;
   padding: number;
 }) {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
@@ -611,14 +814,19 @@ function ContactsScreen({
   const [relation, setRelation] = useState('');
   const [phone, setPhone] = useState('');
 
-  // A friendly message when something in the form needs fixing.
-  const [formError, setFormError] = useState('');
+  // What needs fixing in the form. Stays until the user types or saves again.
+  const [formError, setFormError] = useState<{ text: string } | null>(null);
 
+  // The message about the last change ends when this screen is closed.
+  useEffect(() => onClearMessage, [onClearMessage]);
+
+  // Used by every action that opens or closes the form.
   const resetForm = () => {
+    onClearMessage();
     setName('');
     setRelation('');
     setPhone('');
-    setFormError('');
+    setFormError(null);
   };
 
   // Close the form and forget which contact (if any) was being edited.
@@ -637,10 +845,10 @@ function ContactsScreen({
 
   // "Edit" on a row: open the form pre-filled with that contact's details.
   const startEdit = (contact: TrustedContact) => {
+    resetForm();
     setName(contact.name);
     setRelation(contact.relation);
     setPhone(contact.phone);
-    setFormError('');
     setEditingId(contact.id);
     setIsFormOpen(true);
   };
@@ -653,11 +861,11 @@ function ContactsScreen({
 
     // 1. Check the required fields.
     if (!trimmedName) {
-      setFormError('Please enter a name.');
+      setFormError({ text: 'Enter a name.' });
       return;
     }
     if (!isValidPhone(trimmedPhone)) {
-      setFormError('Please enter a 10-digit phone number.');
+      setFormError({ text: 'Enter a 10-digit phone number.' });
       return;
     }
 
@@ -666,7 +874,7 @@ function ContactsScreen({
       (c) => c.id !== editingId && normalizePhone(c.phone) === normalizePhone(trimmedPhone),
     );
     if (isDuplicate) {
-      setFormError('This phone number is already in your trusted contacts.');
+      setFormError({ text: 'This number is already added.' });
       return;
     }
 
@@ -694,15 +902,17 @@ function ContactsScreen({
       console.log(`Contact added (id ${newContact.id}); ${contacts.length + 1} contact(s) in total`);
     }
 
-    // 4. Clear and close the form.
+    // 4. Clear and close the form. "Saved" is only shown once it really is.
     closeForm();
+    onContactsChanged(isEditing ? 'Contact updated' : 'Contact saved');
   };
 
   // "Delete" in the menu: ask first, then delete only if confirmed.
   const handleDelete = (contact: TrustedContact) => {
+    onClearMessage();
     Alert.alert(
-      'Delete trusted contact?',
-      `${contact.name} will no longer be alerted when you use SOS.`,
+      'Delete contact?',
+      `${contact.name} won't be in your SOS message.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -716,6 +926,7 @@ function ContactsScreen({
             if (editingId === contact.id) {
               closeForm();
             }
+            onContactsChanged('Contact deleted');
           },
         },
       ],
@@ -733,7 +944,9 @@ function ContactsScreen({
         <View style={styles.flex}>
           <Text style={styles.screenTitle}>Trusted contacts</Text>
           <Text style={styles.screenSubtitle}>
-            {contacts.length} added · alerted when you use SOS
+            {contactsUnreadable && contacts.length === 0
+              ? 'Included in your SOS message'
+              : `${contacts.length} added · included in your SOS message`}
           </Text>
         </View>
         {!isFormOpen && contacts.length > 0 && (
@@ -749,20 +962,70 @@ function ContactsScreen({
         )}
       </View>
 
+      {contactsUnreadable && (
+        <View style={styles.card}>
+          <Text style={styles.errorText} accessibilityLiveRegion="polite">
+            Can't read contacts. Trying again…
+            {contacts.length > 0 ? ' New contacts are not saved yet.' : ''}
+          </Text>
+        </View>
+      )}
+
+      {!contactsUnreadable && saveStatus && (
+        <View style={styles.card}>
+          <Text
+            style={saveStatus.kind === 'failed' ? styles.errorText : styles.savedText}
+            accessibilityLiveRegion="polite"
+          >
+            {saveStatus.kind === 'saving'
+              ? 'Saving…'
+              : saveStatus.kind === 'saved'
+                ? saveStatus.text
+                : 'Not saved. Try again before you close SAATH.'}
+          </Text>
+          {saveStatus.kind === 'failed' && (
+            <View style={styles.formActions}>
+              <Pressable
+                onPress={onClearMessage}
+                accessibilityRole="button"
+                accessibilityLabel="Dismiss this message"
+                style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed]}
+              >
+                <Text style={styles.secondaryButtonText}>Dismiss</Text>
+              </Pressable>
+              <Pressable
+                onPress={onRetrySave}
+                accessibilityRole="button"
+                accessibilityLabel="Try saving again"
+                style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed]}
+              >
+                <Text style={styles.primaryButtonText}>Try again</Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+      )}
+
       <View style={styles.card}>
         {/* Empty state: shown when every contact has been removed */}
         {contacts.length === 0 && !isFormOpen && (
           <View style={styles.emptyState}>
-            <Text style={styles.bodyStrong}>No trusted contacts yet</Text>
+            <Text style={styles.bodyStrong}>
+              {contactsUnreadable ? 'Your saved contacts are not shown' : 'No trusted contacts yet'}
+            </Text>
             <Text style={[styles.bodyMuted, styles.centerText]}>
-              Add someone you trust so SAATH knows who to alert in an emergency.
+              {contactsUnreadable
+                ? 'They have not been changed or deleted.'
+                : 'Add someone you trust, so your SOS message has someone to go to.'}
             </Text>
             <Pressable
               onPress={startAdd}
               accessibilityRole="button"
               style={({ pressed }) => [styles.primaryButton, styles.emptyButton, pressed && styles.pressed]}
             >
-              <Text style={styles.primaryButtonText}>Add your first contact</Text>
+              <Text style={styles.primaryButtonText}>
+                {contactsUnreadable ? 'Add a contact' : 'Add your first contact'}
+              </Text>
             </Pressable>
           </View>
         )}
@@ -797,7 +1060,10 @@ function ContactsScreen({
 
             <TextInput
               value={name}
-              onChangeText={setName}
+              onChangeText={(text) => {
+                setName(text);
+                setFormError(null);
+              }}
               placeholder="Name *"
               placeholderTextColor={colors.textMuted}
               style={styles.input}
@@ -807,7 +1073,10 @@ function ContactsScreen({
             />
             <TextInput
               value={relation}
-              onChangeText={setRelation}
+              onChangeText={(text) => {
+                setRelation(text);
+                setFormError(null);
+              }}
               placeholder="Relation (e.g. Sister) - optional"
               placeholderTextColor={colors.textMuted}
               style={styles.input}
@@ -817,7 +1086,10 @@ function ContactsScreen({
             />
             <TextInput
               value={phone}
-              onChangeText={setPhone}
+              onChangeText={(text) => {
+                setPhone(text);
+                setFormError(null);
+              }}
               placeholder="Phone number *"
               placeholderTextColor={colors.textMuted}
               style={styles.input}
@@ -827,7 +1099,11 @@ function ContactsScreen({
               accessibilityLabel="Phone number, required"
             />
 
-            {formError !== '' && <Text style={styles.errorText}>{formError}</Text>}
+            {formError && (
+              <Text style={styles.errorText} accessibilityLiveRegion="polite">
+                {formError.text}
+              </Text>
+            )}
 
             <View style={styles.formActions}>
               <Pressable
@@ -950,27 +1226,123 @@ function ContactMenuButton({
 }
 
 /* ------------------------------------------------------------------ */
-/* History: placeholder until real alerts exist                        */
+/* History: the signed-in user's past SOS alerts                       */
 /* ------------------------------------------------------------------ */
 
+type HistoryResult = Awaited<ReturnType<typeof loadHistory>>;
+type PastAlert = Extract<HistoryResult, { kind: 'ok' }>['alerts'][number];
+
+const ALERT_STATUS = {
+  active: { text: 'Active', color: colors.clayText },
+  resolved: { text: 'Resolved', color: colors.success },
+  cancelled: { text: 'Cancelled', color: colors.textMuted },
+};
+
+const formatTime = (time: string) =>
+  new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+
+// This screen is created anew each time its tab is opened, so the history is
+// loaded again each time too.
 function HistoryScreen({ padding }: { padding: number }) {
+  const [history, setHistory] = useState<HistoryResult | { kind: 'loading' }>({ kind: 'loading' });
+  const newestLoad = useRef(0); // an older, slower answer must not replace a newer one
+
+  const load = useCallback(async () => {
+    newestLoad.current += 1;
+    const thisLoad = newestLoad.current;
+    setHistory({ kind: 'loading' }); // also removes the alerts of a previous user
+    const result = await loadHistory();
+    if (thisLoad === newestLoad.current) setHistory(result);
+  }, []);
+
+  useEffect(() => {
+    load();
+    const stop = onSignInChange(load);
+    return () => {
+      stop();
+      newestLoad.current += 1; // the screen is closed: ignore a late answer
+    };
+  }, [load]);
+
   return (
     <ScrollView contentContainerStyle={[styles.screenContent, { paddingHorizontal: padding }]}>
       <View>
         <Text style={styles.screenTitle}>Alert history</Text>
-        <Text style={styles.screenSubtitle}>A record of SOS alerts you've sent</Text>
+        <Text style={styles.screenSubtitle}>Your past SOS alerts</Text>
       </View>
 
-      <View style={[styles.card, styles.emptyState]}>
-        <View style={styles.statusIcon}>
-          <View style={[styles.dot, styles.statusDot]} />
+      {history.kind === 'loading' && (
+        <View style={[styles.card, styles.emptyState]}>
+          <ActivityIndicator color={colors.primary} />
+          <Text style={styles.bodyMuted} accessibilityLiveRegion="polite">
+            Loading history…
+          </Text>
         </View>
-        <Text style={styles.bodyStrong}>No alerts yet</Text>
-        <Text style={[styles.bodyMuted, styles.centerText]}>
-          When you use SOS, the time and the contacts alerted will appear here.
+      )}
+
+      {history.kind === 'signed-out' && (
+        <View style={[styles.card, styles.emptyState]}>
+          <Text style={styles.bodyStrong}>You are not signed in</Text>
+          <Text style={[styles.bodyMuted, styles.centerText]}>
+            Alert history is only available with an account.
+          </Text>
+        </View>
+      )}
+
+      {history.kind === 'error' && (
+        <View style={[styles.card, styles.emptyState]}>
+          <Text style={styles.errorText} accessibilityLiveRegion="polite">
+            Could not load history. Check your connection.
+          </Text>
+          <Pressable
+            onPress={load}
+            accessibilityRole="button"
+            accessibilityLabel="Retry loading history"
+            style={({ pressed }) => [styles.primaryButton, styles.emptyButton, pressed && styles.pressed]}
+          >
+            <Text style={styles.primaryButtonText}>Retry</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {history.kind === 'ok' && history.alerts.length === 0 && (
+        <View style={[styles.card, styles.emptyState]}>
+          <Text style={styles.bodyStrong}>No alerts yet</Text>
+          <Text style={[styles.bodyMuted, styles.centerText]}>Your SOS alerts will appear here.</Text>
+        </View>
+      )}
+
+      {history.kind === 'ok' && history.alerts.length > 0 && (
+        <View style={styles.card}>
+          {history.alerts.map((alert, index) => (
+            <HistoryRow key={alert.id} alert={alert} isLast={index === history.alerts.length - 1} />
+          ))}
+        </View>
+      )}
+
+      {history.kind === 'ok' && history.alerts.length === HISTORY_LIMIT && (
+        <Text style={[styles.bodyMuted, styles.centerText]}>Showing your latest {HISTORY_LIMIT} alerts</Text>
+      )}
+    </ScrollView>
+  );
+}
+
+function HistoryRow({ alert, isLast }: { alert: PastAlert; isLast: boolean }) {
+  const status = ALERT_STATUS[alert.status];
+  const hasLocation = alert.latitude !== null && alert.longitude !== null;
+  return (
+    <View style={[styles.historyRow, !isLast && styles.contactDivider]}>
+      <View style={styles.flex}>
+        <Text style={styles.bodyStrong}>{formatTime(alert.started_at)}</Text>
+        {alert.ended_at && <Text style={styles.bodyMuted}>Ended {formatTime(alert.ended_at)}</Text>}
+        <Text style={styles.bodyMuted}>
+          {hasLocation
+            ? `Location ${alert.latitude?.toFixed(5)}, ${alert.longitude?.toFixed(5)}`
+            : 'No location'}
         </Text>
       </View>
-    </ScrollView>
+      <Text style={[styles.historyStatus, { color: status.color }]}>{status.text}</Text>
+    </View>
   );
 }
 
@@ -1143,6 +1515,29 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     justifyContent: 'center',
     gap: 8,
+  },
+  sosHint: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: colors.text,
+    marginTop: 16,
+  },
+  // Above the bottom navigation on the other tabs.
+  sosStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    minHeight: 48,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: colors.clay,
+    backgroundColor: colors.claySoft,
+  },
+  sosStripText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.clayText,
   },
   // Compact "Need help?" row under the SOS button.
   sosConfirm: {
@@ -1361,6 +1756,12 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
 
+  // Result of saving a contact
+  savedText: {
+    fontSize: 13,
+    color: colors.success,
+  },
+
   // Contact form
   form: {
     marginTop: 12,
@@ -1422,20 +1823,15 @@ const styles = StyleSheet.create({
   },
 
   // History
-  statusIcon: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: colors.primarySoft,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 4,
+  historyRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    paddingVertical: 12,
+    gap: 12,
   },
-  statusDot: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: colors.success,
+  historyStatus: {
+    fontSize: 13,
+    fontWeight: '600',
   },
 
   // Settings

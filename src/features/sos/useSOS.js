@@ -63,6 +63,19 @@ const LOGOUT_UPLOAD_LIMIT_MS = 5000;
  * @property {{ id: string, startedAt: string, onThisPhone: boolean }[]} earlierOpen
  *   older SOSs of the same user that are still active next to the current one
  * @property {boolean} stoppingEarlier
+ * @property {{ id: string, kind: Outcome } | null} outcome
+ *   the last thing the user (or the countdown) decided, only to tell them.
+ *   Never stored. App.tsx clears it after a few seconds (clearOutcome); the
+ *   next SOS clears it too.
+ */
+/**
+ * 'yes', 'timeout'   the SOS goes on after the "Need help?" check
+ * 'declined'         NO was pressed; nobody was messaged
+ * 'notMessaged'      stopped; nobody was messaged
+ * 'notTold'          stopped; the contacts were not told
+ * 'safeOpened'       stopped; the "I am safe" message was opened
+ * 'safeFailed'       stopped; the "I am safe" message was not sent
+ * @typedef {'yes' | 'timeout' | 'declined' | 'notMessaged' | 'notTold' | 'safeOpened' | 'safeFailed'} Outcome
  */
 /** @type {SOSState} */
 let state = {
@@ -79,6 +92,7 @@ let state = {
   ownerless: false,
   earlierOpen: [],
   stoppingEarlier: false,
+  outcome: null,
 };
 const listeners = new Set();
 
@@ -389,6 +403,7 @@ onUserChange(async () => {
     if (version !== userVersion) return;
     if (owner && owner !== userId && isLive(alert.id)) {
       stopTracking();
+      lastEnded = null;
       setState({
         alert: null,
         status: 'ready',
@@ -396,6 +411,7 @@ onUserChange(async () => {
         preparing: false,
         locating: false,
         livePoint: null,
+        outcome: null,
         contacts: [],
         contactsStatus: 'loading',
       });
@@ -495,21 +511,23 @@ AppState.addEventListener('change', (appState) => {
 // Only opening the SMS app waits for it; the SOS itself is already saved and
 // tracked. It lives here, so switching screens can't lose it.
 let decision = null; // { id, timer, resolve }
+let lastEnded = null; // the SOS that ended last, until a new one is started
 
 // Settle the check for alert `id` (once; later calls do nothing).
-function decide(id, answer) {
+/** @param {string} id @param {'yes' | 'cancelled'} answer @param {Outcome} [kind] */
+function decide(id, answer, kind = 'yes') {
   if (decision?.id !== id) return;
   const { timer, resolve } = decision;
   clearTimeout(timer);
   decision = null;
-  setState({ pendingConfirm: null });
+  setState(answer === 'yes' ? { pendingConfirm: null, outcome: { id, kind } } : { pendingConfirm: null });
   resolve(answer);
 }
 
 // Resolves 'yes' on YES or when time runs out, 'cancelled' if the SOS ends.
 function askForHelp(id) {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => decide(id, 'yes'), CONFIRM_MS);
+    const timer = setTimeout(() => decide(id, 'yes', 'timeout'), CONFIRM_MS);
     decision = { id, timer, resolve };
     setState({ pendingConfirm: { id, deadline: Date.now() + CONFIRM_MS } });
   });
@@ -564,7 +582,8 @@ async function sendSOS({ askFirst = false } = {}) {
   // on doesn't become its owner.
   const owner = userRightNow();
   const createdBy = lastKnownUserId();
-  setState({ status: 'sending' });
+  lastEnded = null;
+  setState({ status: 'sending', outcome: null });
   let id;
   try {
     await restoreOnce(); // an SOS from before a restart may still be loading
@@ -615,10 +634,8 @@ async function sendSOS({ askFirst = false } = {}) {
     await composeSms(id, state.alert.point);
   } catch (e) {
     if (!isLive(id)) return undefined;
-    Popup.alert(
-      'SMS could not be opened',
-      `Your SOS is still active, but your contacts have not been messaged. Call them, or call 112 if you are in danger.\n(${e.message})`,
-    );
+    console.warn('[SOS] the SMS app could not be opened', e?.message);
+    Popup.alert('Could not open SMS', 'Contacts not messaged. Call them or 112. SOS is still active.');
   }
   return undefined;
 }
@@ -644,17 +661,20 @@ async function resend() {
     }
     await composeSms(id, point);
   } catch (e) {
-    Popup.alert('Could not open SMS', e.message);
+    console.warn('[SOS] the SMS app could not be opened', e?.message);
+    Popup.alert('Could not open SMS', 'Try again, or call your contacts or 112.');
   }
 }
 
 // endStatus: 'resolved' (I'm safe, tell contacts) or 'cancelled' (stop without SMS)
-async function endSOS(endStatus) {
+/** @param {'resolved' | 'cancelled'} endStatus @param {Outcome} [kind] */
+async function endSOS(endStatus, kind) {
   if (!state.alert) return; // nothing active, or already ending
   const ended = { ...state.alert, status: endStatus, endedAt: new Date().toISOString() };
   // First, before any waiting: it has ended for every screen.
   endedIds.add(ended.id);
   stopTracking();
+  lastEnded = ended.id;
   endings.set(ended.id, { failed: false, startedAt: ended.startedAt });
   setState({
     alert: null,
@@ -663,6 +683,10 @@ async function endSOS(endStatus) {
     preparing: false,
     locating: false,
     livePoint: null,
+    outcome: {
+      id: ended.id,
+      kind: kind ?? (notMessaged(ended) ? 'notMessaged' : 'notTold'), // 'resolved': until the SMS below
+    },
   });
   showEndings();
   showSaveState();
@@ -674,10 +698,18 @@ async function endSOS(endStatus) {
   finished.then(showEarlier);
   await waitUpTo(finished, STORE_LIMIT_MS);
   if (endStatus !== 'resolved' || !ended.contacts.length) return;
+  // Not if a new SOS was started meanwhile: that one is shown then.
+  const tell = (result) => {
+    if (lastEnded === ended.id) setState({ outcome: { id: ended.id, kind: result } });
+  };
+  tell('safeOpened'); // says that Send must be pressed, not that it was sent
   try {
-    await openSms(ended.contacts, safeMessage());
+    const result = await openSms(ended.contacts, safeMessage());
+    tell(result === 'cancelled' ? 'safeFailed' : 'safeOpened'); // again, now that the user is back
   } catch (e) {
-    Popup.alert('Alert stopped', `The "I am safe" SMS could not be opened: ${e.message}`);
+    tell('safeFailed');
+    console.warn('[SOS] the "I am safe" SMS could not be opened', e?.message);
+    Popup.alert('Could not open SMS', 'SOS is stopped. Tell your contacts you are safe.');
   }
 }
 
@@ -714,8 +746,8 @@ async function stopEarlier(id) {
   showSaveState();
   if (!stopped) {
     Popup.alert(
-      'The earlier SOS is still open',
-      'It could not be stopped. Check your connection and try again. Your current SOS keeps running.',
+      'Earlier SOS not stopped',
+      'Check your connection and try again. Your current SOS keeps running.',
     );
   }
   return stopped;
@@ -778,7 +810,14 @@ function confirmSOS() {
   if (decision) decide(decision.id, 'yes');
 }
 function declineSOS() {
-  if (decision) endSOS('cancelled');
+  if (decision) endSOS('cancelled', 'declined');
+}
+
+// Forget one outcome message. Only that one: a newer message stays. Changes
+// nothing about the SOS itself.
+/** @param {SOSState['outcome']} old */
+function clearOutcome(old) {
+  if (old && state.outcome === old) setState({ outcome: null });
 }
 
 /* ------------------------------------------------------------------ */
@@ -790,9 +829,10 @@ const actions = {
   confirmSOS,
   declineSOS,
   resend,
-  endSOS,
+  endSOS: (/** @type {'resolved' | 'cancelled'} */ endStatus) => endSOS(endStatus),
   retryEnding,
   stopEarlier,
+  clearOutcome,
   refreshContacts: () => refreshContacts(),
 };
 
