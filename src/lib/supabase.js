@@ -7,8 +7,10 @@ import { createClient } from '@supabase/supabase-js';
 
 const url = process.env.EXPO_PUBLIC_SUPABASE_URL;
 const key = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+const hasPlaceholder = (value) => /YOUR-PROJECT|xxxxx|placeholder/i.test(value || '');
+export const isSupabaseConfigured = Boolean(url && key && !hasPlaceholder(url) && !hasPlaceholder(key));
 
-if (!url || !key) {
+if (!isSupabaseConfigured) {
   console.warn('Supabase keys are missing. Create a .env file from .env.example.');
 }
 

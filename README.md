@@ -25,14 +25,19 @@ SAFE//NET is a mobile-first safety companion designed to help users plan journey
 
 | Token | Value | Use |
 |---|---|---|
-| `background` | `#090A0E` | Main screen canvas |
-| `surface` | `#12151B` | Cards and panels |
-| `surfaceRaised` | `#191D25` | Nested / raised surfaces |
-| `primaryRed` | `#C52B43` | Primary emphasis and emergency action |
-| `deepRed` | `#7D182B` | Secondary red, separators and restrained highlights |
-| `textPrimary` | `#F3F1F2` | Main text |
-| `textSecondary` | `#B0B5C0` | Secondary text |
-| `border` | `#34303A` | Subtle dividers |
+| `background` | `#090A0D` | Main screen canvas |
+| `surface` | `#14161C` | Cards and panels |
+| `surfaceSecondary` | `#1D2028` | Inputs and nested surfaces |
+| `primary` | `#C82D49` | Routine primary actions and selected controls |
+| `primaryMuted` | `#761D32` | Muted crimson surfaces |
+| `emergency` | `#F04452` | SOS and critical states only |
+| `text` | `#E9E9ED` | Main text |
+| `textSecondary` | `#A3A6B0` | Supporting text and labels |
+| `success` | `#55B88B` | Confirmed safe / success status |
+| `warning` | `#E5AA55` | Warning and pending status |
+| `border` | `#30313A` | Subtle dividers |
+
+The Expo implementation keeps its shared palette in `src/theme/colors.js`, with spacing, radius and typography tokens alongside it. The Safer Route screen uses dark CARTO/OpenStreetMap tiles and retains visible provider attribution. Route efficiency is based on returned time and distance only, never a safety rating.
 
 Use a consistent spacing scale, clear typography, restrained motion and comfortable touch targets. Red is reserved for high-priority actions and status. Avoid neon gradients, excessive glow, generic glassmorphism, fake counters, decorative charts, random emoji and stock illustrations that do not support a task. The clandestine mood is visual only; permissions, location sharing and recording must remain obvious and consent-based.
 

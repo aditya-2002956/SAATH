@@ -1,6 +1,8 @@
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import type { User } from '@supabase/supabase-js';
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   type HostInstance,
   KeyboardAvoidingView,
@@ -14,37 +16,47 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { SOSScreen, saveContacts, loadContacts } from './src/features/sos';
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { SOSScreen, loadContactsWithStatus } from './src/features/sos';
+import { AuthScreen } from './src/features/auth/AuthScreen';
+import { SafeRouteScreen } from './src/features/saferoute/SafeRouteScreen';
+import { JourneyScreen } from './src/features/journey/JourneyScreen';
+import { loadJourneyCheckIn, type JourneyCheckIn } from './src/features/journey/journeyService';
+import { AuthProvider, useAuth } from './src/providers/AuthProvider';
+import { colors as themeColors } from './src/theme/colors';
+import { radius, spacing, typography } from './src/theme';
+import {
+  createEmergencyContact,
+  removeEmergencyContact,
+  updateEmergencyContact,
+} from './src/features/sos/contactsService';
 /* ------------------------------------------------------------------ */
 /* Theme                                                               */
 /* ------------------------------------------------------------------ */
 
-// Discreet dark palette: near-black backgrounds so the screen is quiet
-// and low-glare, soft teal accents for trust, and a muted clay for SOS
-// so it is easy to find without looking alarming.
+// Backward-compatible screen aliases mapped to the shared design tokens.
 const colors = {
-  background: '#0D0E0F', // near-black app background
-  surface: '#17191B', // cards
-  surfaceRaised: '#202326', // menus, inputs
-  primary: '#8CC5BC', // soft teal for links, active tabs, accents
-  primaryStrong: '#2F5D62', // deep teal fill for main buttons
-  primarySoft: '#1D3331', // dark teal tint for pills
-  onPrimary: '#EEF5F3', // text on deep teal buttons
-  sage: '#8FB3A7',
-  clay: '#A4604C', // SOS button
-  clayDeep: '#8A4F3E', // SOS pressed
-  claySoft: '#33231E', // SOS ring / warning tint
-  clayText: '#E0A592', // readable clay text (delete, errors)
-  text: '#E8E6E3', // main text
-  textMuted: '#9AA1A6', // secondary text
-  border: '#2A2D30',
-  success: '#7FB08E',
-  amber: '#D1AE6A',
+  background: themeColors.background,
+  surface: themeColors.surface,
+  surfaceRaised: themeColors.surfaceRaised,
+  primary: themeColors.primary,
+  primaryStrong: themeColors.primary,
+  primarySoft: themeColors.primarySurface,
+  onPrimary: themeColors.text,
+  sage: themeColors.success,
+  clay: themeColors.emergency,
+  clayDeep: themeColors.primaryMuted,
+  claySoft: themeColors.emergencyHalo,
+  clayText: themeColors.emergencyText,
+  text: themeColors.text,
+  textMuted: themeColors.textSecondary,
+  border: themeColors.border,
+  success: themeColors.success,
+  amber: themeColors.warning,
 };
 
 /* ------------------------------------------------------------------ */
-/* Sample data (placeholder until contacts are wired up)               */
+/* Trusted contacts                                                     */
 /* ------------------------------------------------------------------ */
 
 type TrustedContact = {
@@ -55,14 +67,8 @@ type TrustedContact = {
   tint: string; //Colour assigned to view
 };
 
-const SAMPLE_CONTACTS: TrustedContact[] = [
-  { id: '1', name: 'Priya Sharma', relation: 'Sister', phone: '+91 98765 43210', tint: '#1D3331' },
-  { id: '2', name: 'Meera Iyer', relation: 'Best friend', phone: '+91 91234 56780', tint: '#2A2536' },
-  { id: '3', name: 'Rohan Verma', relation: 'Flatmate', phone: '+91 99887 76655', tint: '#332C1F' },
-];
-
 // Dark, muted avatar colours. New contacts take turns through this list.
-const AVATAR_TINTS = ['#1D3331', '#2A2536', '#332C1F', '#1E2934'];
+const AVATAR_TINTS = [themeColors.primarySurface, themeColors.surfaceSecondary, themeColors.warningSurface, themeColors.surfaceCool];
 
 // Keep only the digits, and drop a leading "91" country code if present.
 // "+91 98765-43210" -> "9876543210",  "98765 43210" -> "9876543210"
@@ -90,11 +96,11 @@ const getInitials = (name: string) =>
 // The four sections of the app. Only one is shown at a time.
 type Tab = 'home' | 'contacts' | 'history' | 'settings';
 
-const TABS: { key: Tab; label: string }[] = [
-  { key: 'home', label: 'Home' },
-  { key: 'contacts', label: 'Contacts' },
-  { key: 'history', label: 'History' },
-  { key: 'settings', label: 'Settings' },
+const TABS: { key: Tab; label: string; icon: string }[] = [
+  { key: 'home', label: 'Home', icon: '⌂' },
+  { key: 'contacts', label: 'Contacts', icon: '♡' },
+  { key: 'history', label: 'History', icon: '◷' },
+  { key: 'settings', label: 'Settings', icon: '⚙' },
 ];
 
 /* ------------------------------------------------------------------ */
@@ -107,12 +113,33 @@ const TABS: { key: Tab; label: string }[] = [
 export default function App() {
   return (
     <SafeAreaProvider>
-      <AppContent />
+      <AuthProvider>
+        <SessionGate />
+      </AuthProvider>
     </SafeAreaProvider>
   );
 }
 
-function AppContent() {
+function SessionGate() {
+  const { session, isLoading } = useAuth();
+  if (isLoading) return <SessionLoadingScreen />;
+  if (!session) return <AuthScreen />;
+  return <AppContent key={session.user.id} user={session.user} />;
+}
+
+function SessionLoadingScreen() {
+  return (
+    <SafeAreaView style={styles.sessionLoading}>
+      <StatusBar style="light" />
+      <View style={styles.loadingBrandMark} />
+      <Text style={styles.loadingBrand}>SAATH</Text>
+      <Text style={styles.loadingMessage}>Preparing your safety dashboard</Text>
+      <ActivityIndicator color={colors.clay} style={styles.loadingSpinner} />
+    </SafeAreaView>
+  );
+}
+
+function AppContent({ user }: { user: User }) {
   const { width } = useWindowDimensions();
   // Real sizes of the system bars on THIS phone, e.g. { top: 32, bottom: 48 }.
   const insets = useSafeAreaInsets();
@@ -121,31 +148,47 @@ function AppContent() {
   // Which tab is showing. Starts on Home.
   const [activeTab, setActiveTab] = useState<Tab>('home');
   const [showSOS, setShowSOS] = useState(false);
-  // The contacts list lives HERE (not inside the Contacts screen) so it
-  // survives switching tabs, and so Home can show how many contacts exist.
-  // Lives only in memory for now, so it resets when the app reloads.
+  const [showSafeRoute, setShowSafeRoute] = useState(false);
+  const [showJourney, setShowJourney] = useState(false);
+  const { signOut } = useAuth();
+  const [journey, setJourney] = useState<JourneyCheckIn | null>(null);
   const [contacts, setContacts] = useState<TrustedContact[]>([]);
   const [contactsLoaded, setContactsLoaded] = useState(false);
-  useEffect(() => {
-    loadContacts()
-      .then((savedContacts) => {
-        setContacts(savedContacts);
-        
-      })
-      .catch((error) => {
-        console.error('Could not load contacts:', error);
-      })
-      .finally(() => {
-        setContactsLoaded(true);
-      });
+  const [contactsLoadFailed, setContactsLoadFailed] = useState(false);
+  const [contactsAreCached, setContactsAreCached] = useState(false);
+  const refreshContacts = useCallback(async () => {
+    setContactsLoaded(false);
+    setContactsLoadFailed(false);
+    setContactsAreCached(false);
+    try {
+      const result = await loadContactsWithStatus();
+      setContacts(result.contacts);
+      setContactsAreCached(result.source === 'cache');
+    } catch (error) {
+      console.warn('Could not load trusted contacts:', error instanceof Error ? error.message : String(error));
+      setContactsLoadFailed(true);
+    } finally {
+      setContactsLoaded(true);
+    }
   }, []);
 
   useEffect(() => {
-    if (!contactsLoaded) return; // Don't save until contacts are loaded
-    saveContacts(contacts).catch((error) => {
-      console.error('Could not save contacts:', error);
-    });
-  }, [contacts, contactsLoaded]);
+    void refreshContacts();
+  }, [refreshContacts, user.id]);
+
+  useEffect(() => {
+    let mounted = true;
+    void loadJourneyCheckIn(user.id)
+      .then((savedJourney) => { if (mounted) setJourney(savedJourney); })
+      .catch(() => { if (mounted) setJourney(null); });
+    return () => { mounted = false; };
+  }, [user.id]);
+
+  const handleJourneyPress = async () => {
+    setShowJourney(true);
+  };
+
+  const displayName = String(user.user_metadata?.display_name || user.email?.split('@')[0] || 'friend');
   return (
     // Push content below the status bar by exactly its height.
     <View style={[styles.root, { paddingTop: insets.top }]}>
@@ -166,31 +209,57 @@ function AppContent() {
             setActiveTab('contacts');
           }}
         />
+) : showJourney ? (
+  <JourneyScreen
+    userId={user.id}
+    journey={journey}
+    onBack={() => setShowJourney(false)}
+    onJourneyChange={setJourney}
+  />
+) : showSafeRoute ? (
+  <SafeRouteScreen onBack={() => setShowSafeRoute(false)} />
 ) : (
   <>
     {activeTab === 'home' && (
       <HomeScreen
         contacts={contacts}
+        contactsLoading={!contactsLoaded}
+        contactsLoadFailed={contactsLoadFailed}
+        contactsAreCached={contactsAreCached}
+        journey={journey}
+        displayName={displayName}
         padding={horizontalPadding}
         onOpenContacts={() => setActiveTab('contacts')}
         onOpenSOS={() => setShowSOS(true)}
+        onOpenSafeRoute={() => setShowSafeRoute(true)}
+        onOpenJourney={handleJourneyPress}
       />
     )}
     {activeTab === 'contacts' && (
       <ContactsScreen
         contacts={contacts}
         setContacts={setContacts}
+        contactsLoading={!contactsLoaded}
+        contactsLoadFailed={contactsLoadFailed}
+        onRetry={refreshContacts}
         padding={horizontalPadding}
       />
     )}
     {activeTab === 'history' && <HistoryScreen padding={horizontalPadding} />}
-    {activeTab === 'settings' && <SettingsScreen padding={horizontalPadding} />}
+    {activeTab === 'settings' && (
+      <SettingsScreen
+        padding={horizontalPadding}
+        displayName={displayName}
+        email={user.email ?? ''}
+        onSignOut={signOut}
+      />
+    )}
   </>
 )}
 
       </KeyboardAvoidingView>
 
-      {!showSOS && (
+      {!showSOS && !showSafeRoute && !showJourney && (
   <BottomNav
     activeTab={activeTab}
     onChange={setActiveTab}
@@ -230,6 +299,7 @@ function BottomNav({
             style={styles.navItem}
           >
             <View style={[styles.navPill, isActive && styles.navPillActive]}>
+              <Text style={[styles.navIcon, isActive && styles.navLabelActive]}>{tab.icon}</Text>
               <Text style={[styles.navLabel, isActive && styles.navLabelActive]}>{tab.label}</Text>
             </View>
           </Pressable>
@@ -245,25 +315,34 @@ function BottomNav({
 
 function HomeScreen({
   contacts,
+  contactsLoading,
+  contactsLoadFailed,
+  contactsAreCached,
+  journey,
+  displayName,
   padding,
   onOpenContacts,
   onOpenSOS,
+  onOpenSafeRoute,
+  onOpenJourney,
 }: {
   contacts: TrustedContact[];
+  contactsLoading: boolean;
+  contactsLoadFailed: boolean;
+  contactsAreCached: boolean;
+  journey: JourneyCheckIn | null;
+  displayName: string;
   padding: number;
   onOpenContacts: () => void;
   onOpenSOS: () => void;
+  onOpenSafeRoute: () => void;
+  onOpenJourney: () => void;
 }) {
   const { width } = useWindowDimensions();
   // The SOS button is the hero of the screen: ~55% of the width, clamped
   // so it fits small phones and doesn't get huge on large ones.
   const sosSize = Math.min(Math.max(width * 0.55, 180), 240);
   const hasContacts = contacts.length > 0;
-
-  // UI-only placeholder. Real SOS behaviour comes in a later milestone.
-  const handleSosPreview = () => {
-    onOpenSOS();
-  };
 
   return (
     <ScrollView
@@ -272,13 +351,14 @@ function HomeScreen({
     >
       {/* Header: short and quiet */}
       <View>
-        <Text style={styles.greeting}>Hello, you're not alone</Text>
+        <Text style={styles.greeting}>Good to see you</Text>
+        <Text style={styles.greetingName}>{displayName}</Text>
         <Text style={styles.brand}>SAATH</Text>
       </View>
 
       {/* SOS: centred, nothing competing with it */}
       <View style={styles.sosArea}>
-        <Text style={styles.sosLabel}>Press and hold for help</Text>
+        <Text style={styles.sosLabel}>EMERGENCY ASSISTANCE</Text>
 
         <View
           style={[
@@ -293,12 +373,10 @@ function HomeScreen({
             ]}
           >
             <Pressable
-              onLongPress={handleSosPreview}
-              delayLongPress={800} //0.8 seconds
-              //For talk back only, if used
+              onPress={onOpenSOS}
               accessibilityRole="button"
-              accessibilityLabel="SOS emergency button"
-              accessibilityHint="Press and hold to send an emergency alert. Not active in this preview."
+              accessibilityLabel="Open emergency assistance options"
+              accessibilityHint="Opens the SOS screen, where you can review and confirm an alert."
               android_ripple={{ color: colors.clayDeep, borderless: true, radius: sosSize / 2 }}
               //press response
               style={({ pressed }) => [
@@ -313,12 +391,12 @@ function HomeScreen({
               ]}
             >
               <Text style={styles.sosText}>SOS</Text>
-              <Text style={styles.sosSubText}>Hold</Text>
+              <Text style={styles.sosSubText}>OPEN OPTIONS</Text>
             </Pressable>
           </View>
         </View>
 
-        <Text style={styles.sosFootnote}>Discreet mode · no sound or flash</Text>
+        <Text style={styles.sosFootnote}>Review the alert before opening your SMS app</Text>
       </View>
 
       {/* Essentials: who will be alerted, and location status */}
@@ -326,8 +404,9 @@ function HomeScreen({
         <Pressable
           onPress={onOpenContacts}
           accessibilityRole="button"
-          accessibilityLabel={
-            hasContacts
+          accessibilityLabel={contactsLoadFailed
+            ? 'Trusted contacts are unavailable. Retry by opening contacts.'
+            : hasContacts
               ? `${contacts.length} trusted contacts ready. Manage contacts.`
               : 'No trusted contacts yet. Add a contact.'
           }
@@ -335,12 +414,20 @@ function HomeScreen({
         >
           <View style={[styles.dot, { backgroundColor: hasContacts ? colors.success : colors.amber }]} />
           <Text style={[styles.bodyStrong, styles.flex]}>
-            {hasContacts
+            {contactsLoading
+              ? 'Loading trusted contacts…'
+              : contactsLoadFailed
+              ? 'Contacts could not be loaded'
+              : hasContacts
               ? `${contacts.length} trusted ${contacts.length === 1 ? 'contact' : 'contacts'} ready`
               : 'No trusted contacts yet'}
           </Text>
-          <Text style={styles.linkText}>{hasContacts ? 'Manage ›' : 'Add ›'}</Text>
+          <Text style={styles.linkText}>{contactsLoading ? '' : contactsLoadFailed ? 'Retry ›' : hasContacts ? 'Manage ›' : 'Add ›'}</Text>
         </Pressable>
+
+        {contactsAreCached && (
+          <Text style={styles.cacheNotice}>Showing this account’s saved contacts while offline.</Text>
+        )}
 
         <View style={styles.statusDivider} />
 
@@ -350,7 +437,45 @@ function HomeScreen({
           <Text style={styles.cardMeta}>Asks first</Text>
         </View>
       </View>
+
+      <View style={styles.moreTools}>
+        <Text style={styles.cardEyebrow}>MORE SAFETY TOOLS</Text>
+        <FeatureStatusRow
+          title="Journey check-in"
+          detail={journey
+            ? `To ${journey.destination} · arrival by ${new Date(journey.expectedArrivalAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+            : 'Set an arrival time and check in when you reach safety.'}
+          onPress={onOpenJourney}
+          statusLabel={journey ? 'CHECK IN' : 'SET UP'}
+        />
+        <View style={styles.statusDivider} />
+        <FeatureStatusRow
+          title="Safer route"
+          detail="Plan a route and search nearby help in Google Maps."
+          onPress={onOpenSafeRoute}
+          statusLabel="OPEN"
+        />
+      </View>
     </ScrollView>
+  );
+}
+
+function FeatureStatusRow({ title, detail, onPress, statusLabel }: { title: string; detail: string; onPress?: () => void; statusLabel?: string }) {
+  return (
+    <Pressable
+      accessibilityRole={onPress ? 'button' : undefined}
+      accessibilityLabel={`${title}. ${onPress ? 'Open route planner.' : 'Not connected yet.'}`}
+      disabled={!onPress}
+      onPress={onPress}
+      style={styles.featureStatusRow}
+    >
+      <View style={styles.featureMark} />
+      <View style={styles.flex}>
+        <Text style={styles.bodyStrong}>{title}</Text>
+        <Text style={styles.bodyMuted}>{detail}</Text>
+      </View>
+      <Text style={styles.pendingLabel}>{statusLabel ?? 'PENDING'}</Text>
+    </Pressable>
   );
 }
 
@@ -361,10 +486,16 @@ function HomeScreen({
 function ContactsScreen({
   contacts,
   setContacts,
+  contactsLoading,
+  contactsLoadFailed,
+  onRetry,
   padding,
 }: {
   contacts: TrustedContact[];
   setContacts: Dispatch<SetStateAction<TrustedContact[]>>;
+  contactsLoading: boolean;
+  contactsLoadFailed: boolean;
+  onRetry: () => void | Promise<void>;
   padding: number;
 }) {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
@@ -409,6 +540,7 @@ function ContactsScreen({
   const [name, setName] = useState('');
   const [relation, setRelation] = useState('');
   const [phone, setPhone] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
 
   // A friendly message when something in the form needs fixing.
   const [formError, setFormError] = useState('');
@@ -444,7 +576,7 @@ function ContactsScreen({
     setIsFormOpen(true);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     const trimmedName = name.trim();
     const trimmedRelation = relation.trim();
     const trimmedPhone = phone.trim();
@@ -468,50 +600,54 @@ function ContactsScreen({
       return;
     }
 
-    if (isEditing) {
-      // 3a. EDIT: make a new list where only the matching contact is replaced.
-      //     id and avatar colour stay the same.
-      setContacts(
-        contacts.map((c) =>
-          c.id === editingId
-            ? { ...c, name: trimmedName, relation: trimmedRelation, phone: trimmedPhone }
-            : c,
-        ),
-      );
-    } else {
-      // 3b. ADD: build the new contact and add it to the end of a new list.
-      const newContact: TrustedContact = {
-        id: Date.now().toString(), // unique enough for in-memory use
-        name: trimmedName,
-        relation: trimmedRelation, // optional, may be ''
-        phone: trimmedPhone,
-        tint: AVATAR_TINTS[contacts.length % AVATAR_TINTS.length],
-      };
-      setContacts([...contacts, newContact]);
-      
+    setIsSaving(true);
+    try {
+      let savedContact: TrustedContact;
+      if (isEditing) {
+        const existing = contacts.find((contact) => contact.id === editingId);
+        if (!existing) throw new Error('This contact is no longer available. Refresh the list and try again.');
+        savedContact = await updateEmergencyContact({
+          ...existing,
+          name: trimmedName,
+          relation: trimmedRelation,
+          phone: trimmedPhone,
+        });
+        setContacts((current) => current.map((contact) => contact.id === editingId ? savedContact : contact));
+      } else {
+        savedContact = await createEmergencyContact({
+          name: trimmedName,
+          relation: trimmedRelation,
+          phone: trimmedPhone,
+        });
+        setContacts((current) => [...current, savedContact]);
+      }
+      closeForm();
+    } catch (error) {
+      console.warn('Could not save trusted contact:', error instanceof Error ? error.message : String(error));
+      const detail = error instanceof Error ? error.message : '';
+      setFormError(detail ? `Could not save contact: ${detail}` : 'We could not save this contact. Check your connection and try again.');
+    } finally {
+      setIsSaving(false);
     }
-
-    // 4. Clear and close the form.
-    closeForm();
   };
 
   // "Delete" in the menu: ask first, then delete only if confirmed.
   const handleDelete = (contact: TrustedContact) => {
     Alert.alert(
       'Delete trusted contact?',
-      `${contact.name} will no longer be alerted when you use SOS.`,
+          `${contact.name} will be removed from the list used to prepare SOS messages.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete',
           style: 'destructive',
-          onPress: () => {
-            // Keep every contact EXCEPT this one. Uses the latest list (prev)
-            // because this runs later, after the user taps "Remove".
-            setContacts((prev) => prev.filter((c) => c.id !== contact.id));
-            // If we were editing this contact, close the form too.
-            if (editingId === contact.id) {
-              closeForm();
+          onPress: async () => {
+            try {
+              await removeEmergencyContact(contact.id);
+              setContacts((prev) => prev.filter((c) => c.id !== contact.id));
+              if (editingId === contact.id) closeForm();
+            } catch {
+              Alert.alert('Contact not removed', 'We could not update your trusted contacts. Check your connection and try again.');
             }
           },
         },
@@ -530,7 +666,7 @@ function ContactsScreen({
         <View style={styles.flex}>
           <Text style={styles.screenTitle}>Trusted contacts</Text>
           <Text style={styles.screenSubtitle}>
-            {contacts.length} added · alerted when you use SOS
+            {contacts.length} saved · used to prepare SOS messages for your review
           </Text>
         </View>
         {!isFormOpen && contacts.length > 0 && (
@@ -547,8 +683,26 @@ function ContactsScreen({
       </View>
 
       <View style={styles.card}>
-        {/* Empty state: shown when every contact has been removed */}
-        {contacts.length === 0 && !isFormOpen && (
+      {/* A remote error must not be presented as an empty contact list. */}
+      {contactsLoading && !isFormOpen && (
+        <View style={[styles.card, styles.loadingContacts]}>
+          <ActivityIndicator color={colors.primary} />
+          <Text style={styles.bodyMuted}>Loading your contacts…</Text>
+        </View>
+      )}
+
+      {contactsLoadFailed && !isFormOpen && (
+        <View style={styles.emptyState}>
+          <Text style={styles.bodyStrong}>Contacts could not be loaded</Text>
+          <Text style={[styles.bodyMuted, styles.centerText]}>Your contacts were not changed. Check your connection and retry.</Text>
+          <Pressable onPress={onRetry} accessibilityRole="button" style={styles.secondaryButton}>
+            <Text style={styles.secondaryButtonText}>Try again</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {/* Empty state: shown when every contact has been removed */}
+      {contacts.length === 0 && !isFormOpen && !contactsLoadFailed && !contactsLoading && (
           <View style={styles.emptyState}>
             <Text style={styles.bodyStrong}>No trusted contacts yet</Text>
             <Text style={[styles.bodyMuted, styles.centerText]}>
@@ -629,6 +783,7 @@ function ContactsScreen({
             <View style={styles.formActions}>
               <Pressable
                 onPress={closeForm}
+                disabled={isSaving}
                 accessibilityRole="button"
                 style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed]}
               >
@@ -636,11 +791,12 @@ function ContactsScreen({
               </Pressable>
               <Pressable
                 onPress={handleSave}
+                disabled={isSaving}
                 accessibilityRole="button"
-                style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed]}
+                style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, isSaving && styles.disabled]}
               >
                 <Text style={styles.primaryButtonText}>
-                  {isEditing ? 'Save changes' : 'Save contact'}
+                  {isSaving ? 'Saving…' : isEditing ? 'Save changes' : 'Save contact'}
                 </Text>
               </Pressable>
             </View>
@@ -747,7 +903,7 @@ function ContactMenuButton({
 }
 
 /* ------------------------------------------------------------------ */
-/* History: placeholder until real alerts exist                        */
+/* History: show a clear next step until the incident timeline module lands */
 /* ------------------------------------------------------------------ */
 
 function HistoryScreen({ padding }: { padding: number }) {
@@ -755,16 +911,16 @@ function HistoryScreen({ padding }: { padding: number }) {
     <ScrollView contentContainerStyle={[styles.screenContent, { paddingHorizontal: padding }]}>
       <View>
         <Text style={styles.screenTitle}>Alert history</Text>
-        <Text style={styles.screenSubtitle}>A record of SOS alerts you've sent</Text>
+        <Text style={styles.screenSubtitle}>Your safety activity</Text>
       </View>
 
       <View style={[styles.card, styles.emptyState]}>
         <View style={styles.statusIcon}>
-          <View style={[styles.dot, styles.statusDot]} />
+          <Text style={styles.statusIconText}>◷</Text>
         </View>
-        <Text style={styles.bodyStrong}>No alerts yet</Text>
+        <Text style={styles.bodyStrong}>Activity timeline coming soon</Text>
         <Text style={[styles.bodyMuted, styles.centerText]}>
-          When you use SOS, the time and the contacts alerted will appear here.
+          This screen will show confirmed incident and journey updates when those modules are connected.
         </Text>
       </View>
     </ScrollView>
@@ -772,25 +928,53 @@ function HistoryScreen({ padding }: { padding: number }) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Settings: read-only preview of upcoming options                     */
+/* Settings: account and honest app settings                            */
 /* ------------------------------------------------------------------ */
 
 const SETTINGS_PREVIEW: { label: string; value: string }[] = [
-  { label: 'Discreet mode', value: 'On' },
-  { label: 'Location sharing', value: 'Asks first' },
-  { label: 'SOS hold time', value: '0.8 seconds' },
-  { label: 'App version', value: '1.0.0 (preview)' },
+  { label: 'Location sharing', value: 'Only after you choose SOS' },
+  { label: 'Contact access', value: 'Private to your account' },
 ];
 
-function SettingsScreen({ padding }: { padding: number }) {
+function SettingsScreen({
+  padding,
+  displayName,
+  email,
+  onSignOut,
+}: {
+  padding: number;
+  displayName: string;
+  email: string;
+  onSignOut: () => Promise<void>;
+}) {
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState('');
+
+  const handleSignOut = async () => {
+    setSigningOut(true);
+    setSignOutError('');
+    try {
+      await onSignOut();
+    } catch (error) {
+      setSignOutError(error instanceof Error && error.message.startsWith('End or cancel')
+        ? error.message
+        : 'Sign out did not complete. Check your connection and try again.');
+      setSigningOut(false);
+    }
+  };
+
   return (
     <ScrollView contentContainerStyle={[styles.screenContent, { paddingHorizontal: padding }]}>
       <View>
         <Text style={styles.screenTitle}>Settings</Text>
-        <Text style={styles.screenSubtitle}>Preview only · options can't be changed yet</Text>
+        <Text style={styles.screenSubtitle}>Account and privacy</Text>
       </View>
 
       <View style={styles.card}>
+        <Text style={styles.cardEyebrow}>SIGNED IN AS</Text>
+        <Text style={styles.accountName}>{displayName}</Text>
+        <Text style={styles.bodyMuted}>{email}</Text>
+        <View style={styles.statusDivider} />
         {SETTINGS_PREVIEW.map((item, index) => (
           <View
             key={item.label}
@@ -804,6 +988,17 @@ function SettingsScreen({ padding }: { padding: number }) {
           </View>
         ))}
       </View>
+
+      {signOutError ? <Text style={styles.errorText}>{signOutError}</Text> : null}
+      <Pressable
+        onPress={handleSignOut}
+        disabled={signingOut}
+        accessibilityRole="button"
+        accessibilityState={{ disabled: signingOut }}
+        style={({ pressed }) => [styles.signOutButton, pressed && styles.pressed, signingOut && styles.disabled]}
+      >
+        {signingOut ? <ActivityIndicator color={colors.text} /> : <Text style={styles.signOutText}>Sign out</Text>}
+      </Pressable>
     </ScrollView>
   );
 }
@@ -816,6 +1011,36 @@ function SettingsScreen({ padding }: { padding: number }) {
 // subtle border instead to separate them from the page.
 
 const styles = StyleSheet.create({
+  sessionLoading: {
+    flex: 1,
+    backgroundColor: colors.background,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 28,
+  },
+  loadingBrandMark: {
+    width: 42,
+    height: 42,
+    borderRadius: 14,
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: 1,
+    borderColor: colors.border,
+    marginBottom: 14,
+  },
+  loadingBrand: {
+    color: colors.text,
+    fontSize: 22,
+    letterSpacing: 5,
+    fontWeight: '700',
+  },
+  loadingMessage: {
+    color: colors.textMuted,
+    fontSize: 13,
+    marginTop: 9,
+  },
+  loadingSpinner: {
+    marginTop: 20,
+  },
   root: {
     flex: 1,
     backgroundColor: colors.background,
@@ -826,6 +1051,9 @@ const styles = StyleSheet.create({
   },
   pressed: {
     opacity: 0.7,
+  },
+  disabled: {
+    opacity: 0.5,
   },
   centerText: {
     textAlign: 'center',
@@ -839,12 +1067,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingTop: 16,
     paddingBottom: 20,
-    gap: 24,
+    gap: spacing.x6,
   },
   screenContent: {
     paddingTop: 16,
     paddingBottom: 32,
-    gap: 16,
+    gap: spacing.x4,
   },
   screenHeaderRow: {
     flexDirection: 'row',
@@ -852,7 +1080,7 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   screenTitle: {
-    fontSize: 24,
+    ...typography.pageTitle,
     fontWeight: '700',
     color: colors.text,
   },
@@ -867,12 +1095,19 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: colors.textMuted,
   },
-  brand: {
-    fontSize: 28,
+  greetingName: {
+    fontSize: 26,
+    lineHeight: 32,
     fontWeight: '700',
-    letterSpacing: 4,
-    color: colors.primary,
+    color: colors.text,
     marginTop: 2,
+  },
+  brand: {
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 3,
+    color: colors.textMuted,
+    marginTop: 7,
   },
 
   // SOS
@@ -880,15 +1115,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   sosLabel: {
-    fontSize: 17,
-    fontWeight: '600',
-    color: colors.text,
-    marginBottom: 20,
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1.7,
+    color: colors.textMuted,
+    marginBottom: 16,
   },
   // Two dim clay rings make the SOS button easy to find on a dark screen
   // without any glow or bright colour.
   sosRingOuter: {
-    backgroundColor: '#1F1613',
+    backgroundColor: colors.claySoft,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -905,22 +1141,24 @@ const styles = StyleSheet.create({
     fontSize: 44,
     fontWeight: '700',
     letterSpacing: 3,
-    color: '#FBF3EF',
+    color: colors.text,
   },
   sosSubText: {
     fontSize: 13,
-    color: '#F0D9CF',
+    color: colors.clayText,
     marginTop: 2,
     letterSpacing: 1,
   },
   sosFootnote: {
-    fontSize: 12,
+    fontSize: 11,
     color: colors.textMuted,
-    marginTop: 20,
+    marginTop: 16,
+    textAlign: 'center',
   },
 
   // Home essentials card
   statusRow: {
+    minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
@@ -934,20 +1172,54 @@ const styles = StyleSheet.create({
   linkText: {
     fontSize: 13,
     fontWeight: '600',
-    color: colors.primary,
+    color: themeColors.primaryText,
   },
 
   // Generic card + text
   card: {
     backgroundColor: colors.surface,
-    borderRadius: 20,
+    borderRadius: radius.card,
     padding: 16,
     borderWidth: 1,
     borderColor: colors.border,
   },
+  moreTools: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 18,
+    padding: 16,
+    gap: 13,
+  },
+  featureStatusRow: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+  },
+  featureMark: {
+    width: 28,
+    height: 28,
+    borderRadius: 9,
+    backgroundColor: colors.surfaceRaised,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  pendingLabel: {
+    color: colors.textMuted,
+    fontSize: 9,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+  },
   cardMeta: {
     fontSize: 13,
     color: colors.textMuted,
+  },
+  cacheNotice: {
+    color: colors.textMuted,
+    fontSize: 11,
+    lineHeight: 15,
+    marginTop: 8,
   },
   bodyStrong: {
     fontSize: 15,
@@ -999,12 +1271,12 @@ const styles = StyleSheet.create({
   avatarText: {
     fontSize: 14,
     fontWeight: '700',
-    color: colors.primary,
+    color: themeColors.primaryText,
   },
   // Three-dot button: 40×40 tap area around three small dots
   menuButton: {
-    width: 40,
-    height: 40,
+    width: 48,
+    height: 48,
     borderRadius: 20,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1060,13 +1332,14 @@ const styles = StyleSheet.create({
   addButton: {
     backgroundColor: colors.primarySoft,
     paddingHorizontal: 14,
-    paddingVertical: 8,
+    minHeight: 48,
+    paddingVertical: 10,
     borderRadius: 999,
   },
   addButtonText: {
     fontSize: 14,
     fontWeight: '600',
-    color: colors.primary,
+    color: themeColors.primaryText,
   },
   emptyState: {
     alignItems: 'center',
@@ -1075,6 +1348,11 @@ const styles = StyleSheet.create({
   },
   emptyButton: {
     marginTop: 8,
+  },
+  loadingContacts: {
+    alignItems: 'center',
+    padding: 24,
+    gap: 12,
   },
 
   // Contact form
@@ -1099,7 +1377,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: 12,
+    borderRadius: radius.input,
     paddingHorizontal: 14,
     paddingVertical: 12,
     fontSize: 15,
@@ -1109,6 +1387,32 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: colors.clayText,
   },
+  cardEyebrow: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.5,
+    color: colors.textMuted,
+  },
+  accountName: {
+    color: colors.text,
+    fontSize: 20,
+    fontWeight: '700',
+    marginTop: 6,
+  },
+  signOutButton: {
+    minHeight: 50,
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  signOutText: {
+    color: colors.text,
+    fontSize: 14,
+    fontWeight: '700',
+  },
   formActions: {
     flexDirection: 'row',
     justifyContent: 'flex-end',
@@ -1116,9 +1420,10 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   secondaryButton: {
+    minHeight: 48,
     paddingHorizontal: 16,
     paddingVertical: 10,
-    borderRadius: 12,
+    borderRadius: radius.button,
   },
   secondaryButtonText: {
     fontSize: 14,
@@ -1127,9 +1432,10 @@ const styles = StyleSheet.create({
   },
   primaryButton: {
     backgroundColor: colors.primaryStrong,
+    minHeight: 48,
     paddingHorizontal: 18,
     paddingVertical: 10,
-    borderRadius: 12,
+    borderRadius: radius.button,
   },
   primaryButtonText: {
     fontSize: 14,
@@ -1146,6 +1452,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     marginBottom: 4,
+  },
+  statusIconText: {
+    color: colors.textMuted,
+    fontSize: 21,
+    fontWeight: '600',
   },
   statusDot: {
     width: 12,
@@ -1168,7 +1479,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: colors.border,
-    paddingTop: 8,
+    paddingTop: 4,
     // paddingBottom is set in BottomNav from the real navigation-bar height.
     paddingHorizontal: 8,
   },
@@ -1180,20 +1491,30 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   navPill: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 999,
+    minWidth: 64,
+    minHeight: 48,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.button,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 1,
   },
   navPillActive: {
     backgroundColor: colors.primarySoft,
   },
   navLabel: {
-    fontSize: 13,
+    fontSize: 11,
     fontWeight: '500',
     color: colors.textMuted,
   },
+  navIcon: {
+    fontSize: 18,
+    lineHeight: 21,
+    color: colors.textMuted,
+  },
   navLabelActive: {
-    color: colors.primary,
+    color: themeColors.primaryText,
     fontWeight: '700',
   },
 });

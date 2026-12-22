@@ -121,7 +121,7 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
   content: { flexGrow: 1, padding: 24, gap: 16 },
   header: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  back: { width: 44, height: 44, justifyContent: 'center' },
+  back: { width: 48, height: 48, justifyContent: 'center' },
   backText: { fontSize: 36, color: colors.foreground },
   title: { fontSize: 24, fontWeight: '700', color: colors.foreground },
   card: { backgroundColor: colors.card, borderRadius: 16, borderWidth: 1, borderColor: colors.border, padding: 16, gap: 8 },
@@ -132,7 +132,7 @@ const styles = StyleSheet.create({
   sosArea: { flexGrow: 1, justifyContent: 'flex-end', gap: 12, paddingVertical: 8 },
   btn: { minHeight: 52, borderRadius: 14, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16 },
   btnOutline: { borderWidth: 1, borderColor: colors.primary },
-  btnText: { color: '#fff', fontSize: 16, fontWeight: '600' },
+  btnText: { color: colors.text, fontSize: 16, fontWeight: '600' },
   backdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.4)' },
   sheet: { backgroundColor: colors.background, padding: 24, paddingBottom: 40, gap: 16, borderTopLeftRadius: 24, borderTopRightRadius: 24 },
 });

@@ -24,6 +24,6 @@ const styles = StyleSheet.create({
     width: 180, height: 180, borderRadius: 90, backgroundColor: colors.emergency,
     alignItems: 'center', justifyContent: 'center',
   },
-  label: { color: '#fff', fontSize: 48, fontWeight: '700' },
-  hint: { color: '#fff', fontSize: 14, fontWeight: '600' },
+  label: { color: colors.text, fontSize: 48, fontWeight: '700' },
+  hint: { color: colors.text, fontSize: 14, fontWeight: '600' },
 });
